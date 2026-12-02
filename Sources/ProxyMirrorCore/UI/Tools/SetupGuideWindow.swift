@@ -348,6 +348,16 @@ struct SetupGuideWindow: View {
 }
 
 private func setupError(_ error: Error) -> String {
+    if let partial = error as? AndroidEmulatorSetup.RecoveryFailure {
+        var lines = partial.failures.map { failure in
+            let detail = setupError(failure.error)
+            return detail.hasPrefix(failure.serial) ? detail : failure.serial + ": " + detail
+        }
+        if !partial.restored.isEmpty {
+            lines.insert(Strings.Guides.setupRestoredDevices + ": " + partial.restored.joined(separator: ", "), at: 0)
+        }
+        return lines.joined(separator: "\n")
+    }
     if let failure = error as? AndroidEmulatorSetup.Failure {
         switch failure {
         case .invalidInput: return Strings.Guides.setupInvalidState

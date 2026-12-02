@@ -290,6 +290,14 @@ final class ConnState {
         self.reverseRoute = reverseRoute
     }
 
+    /// An IP-address CONNECT can carry a DNS name in TLS SNI. Keep dialing the client's chosen address.
+    func tunnelDialHost(for host: String) -> String? {
+        if let flow = transparentFlow { return flow.dialHost }
+        guard let address = resolvedConnectHost, URLParser.isIPAddress(address),
+              sniffedServerName?.caseInsensitiveCompare(host) == .orderedSame else { return nil }
+        return address
+    }
+
     func allowsMITM(host: String) -> Bool {
         engine.mitmEnabled && !engine.mitmExcludedHosts.contains { Self.hostMatches(host: host, pattern: $0) }
     }
@@ -372,9 +380,10 @@ final class SniPeekHandler: ChannelInboundHandler, RemovableChannelHandler {
                 return channel.eventLoop.makeSucceededVoidFuture()
             }
             return channel.pipeline.removeHandler(proxy).flatMap {
-                configureHTTP2Proxy(channel, engine: state.engine, host: state.transparentFlow == nil ? connectHost : certHost,
-                                    port: state.resolvedConnectPort, clientApplication: state.clientApplication,
-                                    transparentFlow: state.transparentFlow)
+                let authorityHost = state.transparentFlow != nil || URLParser.isIPAddress(connectHost) ? certHost : connectHost
+                return configureHTTP2Proxy(channel, engine: state.engine, host: authorityHost,
+                    dialHost: state.tunnelDialHost(for: authorityHost), port: state.resolvedConnectPort,
+                    clientApplication: state.clientApplication, transparentFlow: state.transparentFlow)
             }
         }
         do {
@@ -610,7 +619,7 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
     private var connectTx: Transaction?
     private var connectRequestHeaders = HTTPHeaders()
     private var connectResolvedAddress: String?
-    private var socksReplyPending = false
+    private var connectReplyPending = false
     private var wsUpstreamInterceptor: WSRelayInterceptor?
     private var wsDownstreamInterceptor: WSRelayInterceptor?
     private var connectAttributionTimeout: Scheduled<Void>?
@@ -739,6 +748,8 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
     }
 
     private func handleRequestHead(_ originalRequest: HTTPRequestHead) {
+        // The first HTTP request confirms that the client accepted the TLS handshake.
+        connectPublication = nil
         responseStart = Date()
         timeoutPolicy = HTTPTransferTimeoutPolicy()
         eventStreamResponse = false
@@ -1317,8 +1328,6 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
         tx.port = port
         tx.path = ""
         tx.isTunnel = true
-        tx.statusCode = 200
-        tx.statusReason = "Connection Established"
         tx.requestVersion = req.version
         tx.requestHeaders = req.headers
         tx.requestBodyComplete = true
@@ -1377,10 +1386,16 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
         }
         let intercept = conn.transparentFlow != nil ? conn.allowsMITM(host: host) : conn.shouldMITM(host: host)
         if !intercept, rejectTunnelIfNeeded(tx, sendResponse: conn.transparentFlow == nil) { return }
-        publish(tx)
         let sniff = intercept || (conn.isSOCKS5 && port == 80)
-        socksReplyPending = conn.isSOCKS5 && !sniff
-        if conn.transparentFlow == nil, !socksReplyPending { writeRaw("HTTP/1.1 200 Connection Established\r\n\r\n") }
+        connectReplyPending = conn.transparentFlow == nil && !sniff
+        if sniff {
+            commitMetadata(tx) {
+                $0.statusCode = 200
+                $0.statusReason = "Connection Established"
+            }
+            if conn.transparentFlow == nil { writeRaw("HTTP/1.1 200 Connection Established\r\n\r\n") }
+        }
+        publish(tx)
 
         let earlyBytes = earlyConnectBytes
         earlyConnectBytes.removeAll(keepingCapacity: true)
@@ -1405,6 +1420,7 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
             headParser = RequestHeadParser()
             mitmActive = !socksHTTP
             if let tx = connectTx {
+                connectTx = nil
                 let sink = conn.engine.sink
                 onMain {
                     tx.isTLSIntercepted = !socksHTTP
@@ -1488,7 +1504,7 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
     private func openUpstream(https: Bool) {
         upstreamReady = false
         guard let tx, let client = clientChannel, let route = routedUpstream else { return }
-        let dialHost = route.resolvedAddress ?? (route.mappedRemote ? route.request.host : conn.transparentFlow?.dialHost ?? route.request.host)
+        let dialHost = route.resolvedAddress ?? (route.mappedRemote ? route.request.host : conn.tunnelDialHost(for: route.request.host) ?? route.request.host)
         let origin = HTTPOrigin(host: route.request.host, dialHost: dialHost, port: route.request.port, tls: https)
         refreshReads()
         origin.resolvingProxy(path: route.request.target, on: client.eventLoop).whenComplete { [weak self] result in
@@ -1566,14 +1582,16 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
         details.clientTLSVersion = TLSConnectionMetadata.clientVersion(on: clientChannel)
         upstreamConnection = details
         if mode == .tunnelConnecting {
-            if socksReplyPending {
-                socksReplyPending = false
+            if connectReplyPending {
+                connectReplyPending = false
                 writeRaw("HTTP/1.1 200 Connection Established\r\n\r\n")
             }
             mode = .tunnelRelay
             if let tx = connectTx {
                 let sink = conn.engine.sink
                 onMain {
+                    tx.statusCode = 200
+                    tx.statusReason = "Connection Established"
                     tx.state = .completed
                     tx.tConnected = connected
                     tx.connectionDetails = details
@@ -1660,14 +1678,19 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
         if let channel, upstreamChannel !== channel { return }
         switch mode {
         case .tunnelConnecting, .tunnelRelay:
-            if socksReplyPending {
-                socksReplyPending = false
-                writeRaw("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            let rejected = connectReplyPending
+            if rejected {
+                connectReplyPending = false
+                writeRaw("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             }
             if let tx = connectTx {
                 let sink = conn.engine.sink
                 onMain {
                     tx.state = .failed
+                    if rejected {
+                        tx.statusCode = 502
+                        tx.statusReason = "Bad Gateway"
+                    }
                     tx.recordFailure(error is OperationIssueProviding ? error : NetworkFailure(.networkTunnelFailed(error.localizedDescription)))
                     tx.duration = Date().timeIntervalSince(tx.startedAt)
                     sink?.transactionUpdated(tx)
@@ -2341,9 +2364,9 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
     /// MITM 后客户端未发出任何明文请求、以证书相关 alert 拒绝代理证书 → 在 CONNECT 事务上标记疑似锁定
     @discardableResult
     private func flagSuspectedPinningIfApplies(_ error: Error) -> Bool {
-        guard mitmActive, tx == nil, connectTx != nil,
-              Self.looksLikeCertificateRejection(error), let connect = connectTx else { return false }
-        connectTx = nil
+        guard mitmActive, tx == nil, let connect = connectPublication?.value,
+              Self.looksLikeCertificateRejection(error) else { return false }
+        connectPublication = nil
         let sink = conn.engine.sink
         NSLog("[ProxyMirror] 疑似 SSL 证书锁定: \(conn.resolvedConnectHost ?? "unknown")")
         onMain {
@@ -2377,6 +2400,18 @@ final class ProxyConnectionHandler: ChannelInboundHandler, RemovableChannelHandl
         connectAttributionTimeout = nil
         downloadPacer?.cancel()
         downloadPacer = nil
+        if let pending = connectTx, let publication = connectPublication, publication.isPublished {
+            let sink = conn.engine.sink
+            let elapsed = Date().timeIntervalSince(pending.startedAt)
+            publication.update { tx in
+                tx.state = .failed
+                tx.recordFailure(NetworkFailure(.networkClientClosed))
+                tx.duration = elapsed
+                sink?.transactionUpdated(tx)
+            }
+        }
+        connectTx = nil
+        connectPublication = nil
         if breakpointGate != nil { failBreakpoint(NetworkFailure(.networkClientClosed)) }
         if mode == .inFlight || mode == .sendingLocal, let tx {
             let sink = conn.engine.sink

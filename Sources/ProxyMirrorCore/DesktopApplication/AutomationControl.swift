@@ -16,20 +16,25 @@ enum AutomationControl {
         let redact = isMCP && app.settings.mcpRedactSensitiveData
         let data = try executeRequest(arguments, app: app, redactForMCP: redact)
         guard redact else { return data }
-        // Code is already generated from the sanitized copy below. Running a
-        // free-form text redactor over source would damage literal quoting.
-        if arguments["operation"] as? String == "copy_as_code" { return data }
+        // These formats sanitize inputs before generating code or schema. A
+        // second pass would rewrite source literals and schema property definitions.
+        if arguments["operation"] as? String == "copy_as_code" || isAPIDocumentExport(arguments) { return data }
         if (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil {
             return try MCPDataRedaction.jsonData(data)
         }
         return Data(MCPDataRedaction.text(String(decoding: data, as: UTF8.self)).utf8)
     }
 
+    private static func isAPIDocumentExport(_ arguments: [String: Any]) -> Bool {
+        arguments["operation"] as? String == "export_flows"
+            && ["openapi", "postman"].contains(arguments["format"] as? String ?? "")
+    }
+
     @MainActor
     private static func executeRequest(_ arguments: [String: Any], app: AppState, redactForMCP: Bool) throws -> Data {
         let operation = try string(arguments, "operation")
         if AutomationWorkbench.operations.contains(operation) {
-            return try AutomationWorkbench.execute(arguments, app: app)
+            return try AutomationWorkbench.execute(arguments, app: app, redactForMCP: redactForMCP)
         }
         let result: Any
         switch operation {
@@ -62,7 +67,9 @@ enum AutomationControl {
             // Clone before code generation as secrets may otherwise be embedded
             // in generated source or its Base64 body literals.
             let flows: [Transaction]
-            if redactForMCP && operation != "query_flows" {
+            // API document exporters decode original wire bodies and sanitize
+            // headers while their names and authentication schemes are still available.
+            if redactForMCP && operation != "query_flows" && !isAPIDocumentExport(arguments) {
                 try checkBodyBudget(matched)
                 flows = try matched.map(redactedCopy)
             } else { flows = matched }
@@ -72,7 +79,7 @@ enum AutomationControl {
                     var row: [String: Any] = ["id": tx.id.uuidString, "sequence": tx.seq, "method": tx.method,
                         "url": tx.fullURL, "status": tx.statusCode, "state": tx.state.rawValue,
                         "durationMS": tx.duration * 1000, "requestBytes": max(tx.requestBytes, tx.requestBody.count),
-                        "responseBytes": max(tx.responseBytes, tx.responseBody.count), "comment": tx.comment,
+                        "responseBytes": tx.responseTransferBytes, "comment": tx.comment,
                         "rules": tx.ruleMatches, "startedAt": ISO8601DateFormatter().string(from: tx.startedAt)]
                     if let name = tx.graphqlOperationName { row["graphqlOperation"] = name }
                     if let pid = tx.clientPID { row["clientPID"] = Int(pid) }
@@ -106,8 +113,8 @@ enum AutomationControl {
                 let format = arguments["format"] as? String ?? "har"
                 switch format {
                 case "har": result = ExportService.buildHAR(flows, redactSensitiveHeaders: app.settings.redactSensitiveHeaders)
-                case "openapi": result = ExportService.buildOpenAPI(matched.map(SessionRecord.init), redactSensitiveHeaders: app.settings.redactSensitiveHeaders || redactForMCP)
-                case "postman": result = ExportService.buildPostman(matched.map(SessionRecord.init), redactSensitiveHeaders: app.settings.redactSensitiveHeaders || redactForMCP)
+                case "openapi": result = ExportService.buildOpenAPI(flows.map(SessionRecord.init), redactSensitiveHeaders: app.settings.redactSensitiveHeaders || redactForMCP)
+                case "postman": result = ExportService.buildPostman(flows.map(SessionRecord.init), redactSensitiveHeaders: app.settings.redactSensitiveHeaders || redactForMCP)
                 case "json":
                     let data = try encode(flows.map(SessionRecord.init))
                     if app.settings.redactSensitiveHeaders { return try ExportRedaction.jsonData(data) }
@@ -118,7 +125,7 @@ enum AutomationControl {
                     let header = ["Sequence", "ID", "Method", "Status", "URL", "Duration(ms)", "Request Bytes", "Response Bytes"]
                     let rows = [header] + flows.map { tx in [String(tx.seq), tx.id.uuidString, tx.method,
                         String(tx.statusCode), tx.fullURL, String(tx.duration * 1000),
-                        String(max(tx.requestBytes, tx.requestBody.count)), String(max(tx.responseBytes, tx.responseBody.count))] }
+                        String(max(tx.requestBytes, tx.requestBody.count)), String(tx.responseTransferBytes)] }
                     return Data(rows.map { $0.map(csv).joined(separator: ",") }.joined(separator: "\r\n").utf8)
                 default: throw LocalControlError.usage("format 必须为 har、json、csv、session、openapi 或 postman。")
                 }

@@ -19,7 +19,7 @@ struct FlowSummarySample: Sendable {
     @MainActor
     init(_ transaction: Transaction) {
         host = transaction.host; statusCode = transaction.statusCode; durationSeconds = transaction.duration
-        uploadedBytes = transaction.requestBytes; downloadedBytes = transaction.responseBytes
+        uploadedBytes = transaction.requestBytes; downloadedBytes = transaction.responseTransferBytes
         switch transaction.state {
         case .pending, .awaiting: state = .inProgress
         case .completed: state = .completed

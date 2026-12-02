@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import ProxyMirrorFoundation
 @preconcurrency import NetworkExtension
 import SystemExtensions
 
@@ -27,6 +28,14 @@ final class TransparentProxyController: NSObject, ObservableObject, @preconcurre
 
     private(set) var needsStop = false
 
+    private var profileLease: TransparentCaptureLease?
+    private static func acquireProfileLease() throws -> TransparentCaptureLease? {
+        // The profiles belong to this macOS user, even when two copies have different capture directories.
+        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+        return try TransparentCaptureLease.acquire(at: support.appendingPathComponent("ProxyMirror/transparent-capture.lock"))
+    }
+
     private var manager: NETransparentProxyManager?
     private var cleanupPending = false
     private var startTask: Task<Void, Error>?
@@ -51,6 +60,10 @@ final class TransparentProxyController: NSObject, ObservableObject, @preconcurre
             throw failure
         }
 
+        guard let lease = try Self.acquireProfileLease() else {
+            throw Failure(OperationIssue.transparentProxyControllerStopTheCurrentTransparentCaptureFirst)
+        }
+        profileLease = lease
         needsStop = true
         state = .activating
         let task = Task {
@@ -76,10 +89,18 @@ final class TransparentProxyController: NSObject, ObservableObject, @preconcurre
         try await stopCapture(endingIn: .idle)
     }
 
-    func recover() async {
-        guard Self.isAvailable, startTask == nil, stopTask == nil, !needsStop else { return }
-        cleanupPending = true
-        try? await stopCapture(endingIn: .idle)
+    func recover() async -> Bool {
+        guard Self.isAvailable, startTask == nil, stopTask == nil, !needsStop else { return false }
+        do {
+            guard let lease = try Self.acquireProfileLease() else { return false }
+            profileLease = lease
+            cleanupPending = true
+            try await stopCapture(endingIn: .idle)
+            return true
+        } catch {
+            state = .failed(issue(for: error, operation: .transparentProxyControllerUnableToStopTransparentCapture).localizedPresentation)
+            return false
+        }
     }
 
     private func startCapture(hostID: String, port: UInt16, token: String) async throws {
@@ -158,6 +179,7 @@ final class TransparentProxyController: NSObject, ObservableObject, @preconcurre
                     try await cleanUpProfiles(hostID: hostID)
                 }
                 needsStop = false
+                profileLease = nil
                 state = finalState
             } catch {
                 let failure = Failure(issue(for: error, operation: .transparentProxyControllerUnableToStopTransparentCapture))

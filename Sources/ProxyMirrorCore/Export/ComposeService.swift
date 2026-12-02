@@ -84,6 +84,13 @@ enum ComposeService {
         return parsed
     }
 
+    static func formRequest(method: String, url: String, headers: String, body: Data?) -> ParsedRequest? {
+        let head = "\(method) \(url) HTTP/1.1\n" + headers.replacingOccurrences(of: "\r\n", with: "\n")
+        guard var parsed = parseHeadOnly(head) else { return nil }
+        parsed.body = body
+        return parsed
+    }
+
     private static func parseHeadOnly(_ head: String) -> ParsedRequest? {
         var lines = head.components(separatedBy: "\n")
         guard let requestLine = lines.first else { return nil }

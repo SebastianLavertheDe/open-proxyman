@@ -77,15 +77,17 @@ final class HTTP2ProxyStreamRouter: ChannelInboundHandler, RemovableChannelHandl
     private let engine: ProxyEngine
     private let pool: HTTP2UpstreamPool
     private let host: String
+    private let dialHost: String?
     private let port: Int
     private let client: SocketAddress?
     private let application: ProcessAppInfo?
     private let transparent: TransparentProxyFlow?
     private var routed = false
 
-    init(engine: ProxyEngine, pool: HTTP2UpstreamPool, host: String, port: Int, client: SocketAddress?,
+    init(engine: ProxyEngine, pool: HTTP2UpstreamPool, host: String, dialHost: String?, port: Int, client: SocketAddress?,
          application: ProcessAppInfo?, transparent: TransparentProxyFlow?) {
         self.engine = engine; self.pool = pool; self.host = host; self.port = port
+        self.dialHost = dialHost
         self.client = client; self.application = application; self.transparent = transparent
     }
 
@@ -99,6 +101,8 @@ final class HTTP2ProxyStreamRouter: ChannelInboundHandler, RemovableChannelHandl
             if frame.headers.first(name: ":protocol") != nil {
                 let request = try HTTP2WebSocketRequest.parse(frame, host: host, port: port)
                 let conn = ConnState(engine: engine)
+                conn.resolvedConnectHost = dialHost
+                conn.sniffedServerName = host
                 conn.http2WebSocket = request
                 conn.clientApplication = application
                 conn.transparentFlow = transparent
@@ -107,7 +111,7 @@ final class HTTP2ProxyStreamRouter: ChannelInboundHandler, RemovableChannelHandl
                 handlers = [HTTP2WebSocketAdapter(request: request), proxy]
             } else {
                 handlers = [HTTP2FramePayloadToHTTP1ServerCodec(),
-                            HTTP2ProxyStream(engine: engine, pool: pool, authorityHost: host, authorityPort: port,
+                            HTTP2ProxyStream(engine: engine, pool: pool, authorityHost: host, dialHost: dialHost, authorityPort: port,
                                 client: client, clientApplication: application, transparentFlow: transparent)]
             }
             try context.pipeline.syncOperations.addHandlers(handlers, position: .after(self))

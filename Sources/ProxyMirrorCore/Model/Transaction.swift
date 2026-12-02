@@ -37,7 +37,11 @@ extension Transaction {
         case .https: return scheme == "https" && !isWebSocket
         case .websocket: return isWebSocket || ct.contains("websocket")
         case .json: return ct.contains("json")
-        case .form: return ct.contains("x-www-form-urlencoded") || ct.contains("multipart/form-data")
+        case .form:
+            return [requestHeaders.value(of: "Content-Type"), contentType].contains { type in
+                let mime = type?.prefix { $0 != ";" }.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return mime == "application/x-www-form-urlencoded" || mime == "multipart/form-data"
+            }
         case .xml: return ct.contains("xml")
         case .js: return ct.contains("javascript") || p.hasSuffix(".js")
         case .css: return ct.contains("css")
@@ -184,8 +188,16 @@ final class Transaction: ObservableObject, Identifiable {
     func recordFailure(_ error: Error) { setFailure(NetworkFailure.capture(error)) }
     @Published var isTLSIntercepted = false     // MITM 解密
     @Published var suspectedPinning = false     // 疑似证书锁定（客户端拒绝代理证书）
-    @Published var sseEvents: [SSEEvent] = []   // text/event-stream 事件级解析结果
-    @Published var sseEventsTruncated = false
+    private var storedSSEEvents: [SSEEvent] = []
+    private var storedSSETruncated = false
+    var sseEvents: [SSEEvent] {
+        get { captureLock.withLock { storedSSEEvents } }
+        set { objectWillChange.send(); captureLock.withLock { storedSSEEvents = newValue } }
+    }
+    var sseEventsTruncated: Bool {
+        get { captureLock.withLock { storedSSETruncated } }
+        set { objectWillChange.send(); captureLock.withLock { storedSSETruncated = newValue } }
+    }
     @Published var sseParseIssue: CapturedFailure?
     @Published var sseDecodingDeferred = false
     var isSSE: Bool { SSEStreamState.matches(contentType) }
@@ -201,6 +213,14 @@ final class Transaction: ObservableObject, Identifiable {
 
     @Published var requestHeaders = HTTPHeaders()
     @Published var responseHeaders = HTTPHeaders()
+    // A standard HAR can contain the decoded entity and the original wire headers.
+    var responseBodyIsDecoded = false
+    var responseBodyHeaders: HTTPHeaders {
+        guard responseBodyIsDecoded else { return responseHeaders }
+        var headers = responseHeaders
+        headers.remove(name: "Content-Encoding")
+        return headers
+    }
     var requestBody: Data {
         get { captureLock.withLock { requestCapture.data } }
         set {
@@ -350,10 +370,16 @@ final class Transaction: ObservableObject, Identifiable {
         return "\(protocolName)://\(authority)\(isTunnel ? "" : urlText)"
     }
 
+    private var responseTransferBytesLocked: Int {
+        responseBodyIsDecoded ? responseCapture.bytes : max(responseCapture.bytes, responseCapture.data.count)
+    }
+
+    var responseTransferBytes: Int { captureLock.withLock { responseTransferBytesLocked } }
+
     var totalSize: Int {
         captureLock.withLock {
             ImportedTrafficMetrics.saturatingTotal(max(requestCapture.bytes, requestCapture.data.count),
-                                                  max(responseCapture.bytes, responseCapture.data.count))
+                                                  responseTransferBytesLocked)
         }
     }
 
@@ -438,11 +464,37 @@ final class Transaction: ObservableObject, Identifiable {
         else { store(true) }
     }
 
+    /// Event payloads are admitted by the parser before entering its publication queue.
+    func receiveSSE(_ events: [SSEEvent], truncated: Bool) {
+        objectWillChange.send()
+        let store = { (retain: Bool) in
+            self.captureLock.withLock {
+                if retain { self.storedSSEEvents.append(contentsOf: events) }
+                self.storedSSETruncated = self.storedSSETruncated || truncated || !retain
+            }
+        }
+        if let captureReservation {
+            captureReservation.publish(charge: events.reduce(0) { $0 + $1.captureCost }, store)
+        } else { store(true) }
+    }
+
+    func applyRecoveredSSE(_ snapshot: SSEInspectionSnapshot) {
+        guard sseEvents.isEmpty, !sseEventsTruncated, !responseTruncated else { return }
+        let admitted = snapshot.events.prefix { captureReservation?.reserveMetadata($0.captureCost) != false }
+        receiveSSE(Array(admitted), truncated: snapshot.truncated || admitted.count < snapshot.events.count)
+        sseParseIssue = snapshot.issue
+        sseDecodingDeferred = snapshot.deferred
+    }
+
     func discardCapturedPayload() {
         captureLock.withLock {
             requestCapture.discard()
             responseCapture.discard()
             storedWebSocketFrames = []
+            if !storedSSEEvents.isEmpty {
+                storedSSEEvents = []
+                storedSSETruncated = true
+            }
         }
     }
 

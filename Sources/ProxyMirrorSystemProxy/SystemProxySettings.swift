@@ -90,6 +90,9 @@ package final class SystemProxySettings {
     private struct Generation: Codable {
         let customHosts: [String]?
         var services: [String: SystemProxyBypassLease]
+        // Older journals only contained the initial, fixed service set.
+        var ownedServiceIDs: Set<String>?
+        var captureLocalRequests: Bool?
     }
 
     private var originals: [String: [String: Any]] = [:]
@@ -131,7 +134,10 @@ package final class SystemProxySettings {
                   let bytes = snapshot["generations"] as? Data,
                   let generations = try? PropertyListDecoder().decode([String: Generation].self, from: bytes),
                   (1...2).contains(generations.count),
-                  generations.values.allSatisfy({ Set($0.services.keys).isSubset(of: Set(originals.keys)) }) else {
+                  generations.values.allSatisfy({ generation in
+                      let owned = generation.ownedServiceIDs ?? Set(originals.keys)
+                      return owned.isSubset(of: Set(originals.keys)) && Set(generation.services.keys).isSubset(of: owned)
+                  }) else {
                 throw SystemProxyError(.bypassRecordInvalid)
             }
             settings.takeoverID = takeoverID
@@ -150,25 +156,42 @@ package final class SystemProxySettings {
     }
 
     package func enable() throws {
-        try configure(enabling: true, hosts: bypassHosts, captureLocalRequests: captureLocalRequests)
+        try configure(.enable, hosts: bypassHosts, captureLocalRequests: captureLocalRequests)
     }
 
     package func updateBypass(_ hosts: [String]?, captureLocalRequests: Bool) throws {
         guard !originals.isEmpty else { throw SystemProxyError(.takeoverRequired) }
-        try configure(enabling: false, hosts: hosts, captureLocalRequests: captureLocalRequests)
+        try configure(.updateBypass, hosts: hosts, captureLocalRequests: captureLocalRequests)
     }
 
-    private func configure(enabling: Bool, hosts: [String]?, captureLocalRequests: Bool) throws {
+    package func enrollNewServices() throws {
+        try configure(.discover, hosts: nil, captureLocalRequests: captureLocalRequests)
+    }
+
+    package enum ServiceChange { case enable, updateBypass, discover }
+    package enum ServiceAction { case takeOver, update, skip }
+
+    package static func action(for change: ServiceChange, known: Bool, ownsProxy: Bool) -> ServiceAction {
+        if !known { return .takeOver }
+        return change == .updateBypass && ownsProxy ? .update : .skip
+    }
+
+    private func configure(_ changeMode: ServiceChange, hosts: [String]?, captureLocalRequests: Bool) throws {
         if let hosts, let issue = SystemProxyBypassList.validationFailure(hosts) { throw issue }
         try change { preferences, services in
             let currentID = try self.committedGeneration(in: preferences)
             let previous = currentID.flatMap { self.generations[$0] }
-            guard enabling || previous != nil else { throw SystemProxyError(.noOwnedServices) }
-            var next = Generation(customHosts: hosts, services: previous?.services ?? [:])
+            guard changeMode == .enable || previous != nil else { throw SystemProxyError(.noOwnedServices) }
+            let known = previous.map { $0.ownedServiceIDs ?? Set(self.originals.keys) } ?? []
+            let hosts = changeMode == .discover ? previous?.customHosts : hosts
+            let capture = changeMode == .discover ? (previous?.captureLocalRequests ?? captureLocalRequests) : captureLocalRequests
+            var next = Generation(customHosts: hosts, services: previous?.services ?? [:],
+                                  ownedServiceIDs: known, captureLocalRequests: capture)
             let saved = try Self.editServices(services) { id, current in
-                guard enabling || (self.originals[id] != nil && Self.ownsProxy(current, port: self.port)) else { return nil }
+                let action = Self.action(for: changeMode, known: known.contains(id), ownsProxy: Self.ownsProxy(current, port: self.port))
+                guard action != .skip else { return nil }
                 var new = current
-                if enabling {
+                if action == .takeOver {
                     for keys in [Self.http, Self.https] {
                         new[keys[0]] = 1; new[keys[1]] = "127.0.0.1"; new[keys[2]] = Int(self.port)
                     }
@@ -187,15 +210,22 @@ package final class SystemProxySettings {
                     plain = hosts
                 }
                 let replacement = SystemProxyBypassLease(restoreHosts: restored, plainHosts: plain,
-                                                         captureLocalRequests: captureLocalRequests, port: self.port)
+                                                         captureLocalRequests: capture, port: self.port)
                 next.services[id] = replacement
                 new[Self.exceptions] = replacement.installedHosts
                 return new
             }
-            guard !saved.isEmpty else { throw SystemProxyError(.noOwnedServices) }
+            if saved.isEmpty {
+                if changeMode == .discover { return false }
+                throw SystemProxyError(.noOwnedServices)
+            }
+            next.ownedServiceIDs = known.union(saved.keys)
             let nextID = UUID().uuidString
             guard SCPreferencesSetValue(preferences, self.generationKey, nextID as CFString) else { throw Self.currentError() }
-            let originals = enabling ? saved : self.originals
+            // Derive ownership from the committed generation. A previous failed commit may
+            // have left a prepared snapshot for a service that we are only taking over now.
+            var originals = self.originals.filter { known.contains($0.key) }
+            for (id, original) in saved where !known.contains(id) { originals[id] = original }
             var pending = [nextID: next]
             if let currentID, let previous { pending[currentID] = previous }
             try self.writeJournal(originals: originals, generations: pending)
@@ -228,9 +258,11 @@ package final class SystemProxySettings {
             // Absent on a failed initial commit or after a completed restore. Retrying
             // apply is safe even if another app has since installed identical rules.
             if id == nil && !self.generations.isEmpty { return false }
-            let leases = id.flatMap { self.generations[$0]?.services } ?? [:]
+            let generation = id.flatMap { self.generations[$0] }
+            let leases = generation?.services ?? [:]
+            let ownedIDs = generation?.ownedServiceIDs ?? Set(self.originals.keys)
             let changed = try Self.editServices(services) { id, current in
-                guard let original = self.originals[id] else { return nil }
+                guard ownedIDs.contains(id), let original = self.originals[id] else { return nil }
                 var restored = Self.restoredConfiguration(current, original: original, ownedPort: self.port,
                                                            ownedBypassLists: self.legacyOwnedLists,
                                                            restorePrevious: previousConfiguration)

@@ -175,6 +175,13 @@ func checkMCPPrivacy(_ test: CoreAssertions) throws {
     test.equal(replay.first(where: { $0.0 == "Content-Length" })?.1, String(MCPDataRedaction.marker.utf8.count), "MCP code replay length matches the sanitized byte count")
     test.expect(!replay.contains(where: { ["content-encoding", "transfer-encoding", "trailer", "proxy-authorization", "host", ":authority", "x-only-this-connection"].contains($0.0.lowercased()) }), "MCP code replay omits stale coding, proxy credentials and connection headers")
     test.equal(originalHeaders.first?.1, "999", "Replay framing normalization preserves original capture headers")
+    let encodedSecret = Data(#"{"password":"har-body-secret"}"#.utf8).base64EncodedString()
+    for encoding in ["encoding", "_encoding"] {
+        let content = MCPDataRedaction.sanitize(["text": encodedSecret, encoding: "base64", "_proxyMirrorWireBody": encodedSecret]) as! [String: Any]
+        test.expect(content["_proxyMirrorWireBody"] == nil, "Private HARs omit original wire bodies")
+        let data = Data(base64Encoded: content["text"] as! String)!
+        test.expect(!String(decoding: data, as: UTF8.self).contains("har-body-secret"), "Private HAR base64 text is sanitized for \(encoding)")
+    }
     test.equal(try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys]), original, "Redaction preserves the original capture representation")
 }
 
@@ -201,12 +208,27 @@ func checkMCPPreferencesRuntime(_ test: CoreAssertions) {
     controller.refresh()
     test.expect(controller.isRunning && controller.errorMessage == nil, "Retry clears stale transport errors")
     test.equal(controller.configuration(client: .codex, transport: .stdio), "codex:stdio", "Configuration uses the selected client and transport")
-    do { try checkMCPGraphQLAutomation(test) }
-    catch { test.expect(false, "GraphQL MCP export regression: \(error)") }
+    do { try checkMCPAutomation(test) }
+    catch { test.expect(false, "MCP configuration and export regression: \(error)") }
 }
 
 @MainActor
-private func checkMCPGraphQLAutomation(_ test: CoreAssertions) throws {
+private func checkCodexMCPConfiguration(_ test: CoreAssertions) throws {
+    let endpoint = "http://127.0.0.1:12345/mcp"
+    let descriptor: [String: Any] = ["url": endpoint, "headers": ["Authorization": "Bearer fixture/token"]]
+    let descriptorURL = MCPServer.descriptorURL
+    try FileManager.default.createDirectory(at: descriptorURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try PrivateAppFile.write(JSONSerialization.data(withJSONObject: descriptor), to: descriptorURL)
+    let httpConfig = MCPServer.clientConfiguration(client: .codex, transport: .http)
+    test.equal(httpConfig, "[mcp_servers.proxymirror]\nurl = \"\(endpoint)\"\nhttp_headers = { Authorization = \"Bearer fixture/token\" }\n",
+               "Codex HTTP configuration emits TOML-compatible URL and token strings")
+    let stdio = MCPServer.clientConfiguration(client: .codex, transport: .stdio)
+    test.expect(stdio?.contains("command = \"/") == true && stdio?.contains("\\/") == false,
+                "Codex stdio configuration contains a TOML-compatible absolute executable path")
+}
+
+@MainActor
+private func checkMCPAutomation(_ test: CoreAssertions) throws {
     let directory = try makeCheckDirectory()
     let previousSupport = ProcessInfo.processInfo.environment["PM_SUPPORT_DIR"]
     setenv("PM_SUPPORT_DIR", directory.path, 1)
@@ -223,16 +245,18 @@ private func checkMCPGraphQLAutomation(_ test: CoreAssertions) throws {
     settings.mcpEnabled = true
     settings.mcpRedactSensitiveData = true
     let app = AppState(settings: settings, launchServices: false)
+    try checkCodexMCPConfiguration(test)
     let tx = Transaction(captureBudget: CaptureBudget(limit: 1024 * 1024))
     tx.method = "POST"; tx.host = "graphql.example"; tx.path = "/graphql"
-    tx.requestHeaders = HTTPHeaders([("Content-Type", "application/json")])
+    tx.requestHeaders = HTTPHeaders([("Content-Type", "application/json"), ("Authorization", "Bearer auth-secret"),
+                                     ("Access-Token", "custom-header-secret")])
     tx.requestBody = try JSONSerialization.data(withJSONObject: [
         "query": #"mutation Login($v: String!, $w: String!) { login(password: [$v], credentials: {opaque: $w}, token: "automation-graphql-secret", label: "visible") { id } }"#,
         "variables": ["v": "automation-array-secret", "w": "automation-object-secret"]] as [String: Any])
     tx.requestBodyComplete = true
     app.store.add(tx)
     let original = tx.requestBody
-    let secrets = ["automation-graphql-secret", "automation-array-secret", "automation-object-secret"]
+    let secrets = ["automation-graphql-secret", "automation-array-secret", "automation-object-secret", "custom-header-secret", "auth-secret"]
     func containsSecret(_ text: String) -> Bool {
         if secrets.contains(where: text.contains) { return true }
         let pattern = try! NSRegularExpression(pattern: "[A-Za-z0-9+/]{16,}={0,2}")
@@ -243,7 +267,7 @@ private func checkMCPGraphQLAutomation(_ test: CoreAssertions) throws {
         }
     }
     for operation in ["get_flow", "export_flows", "copy_as_code"] {
-        for option in operation == "export_flows" ? ["har", "json", "session"] : operation == "copy_as_code" ? ["curl", "python", "fetch"] : [""] {
+        for option in operation == "export_flows" ? ["har", "json", "session", "openapi", "postman"] : operation == "copy_as_code" ? ["curl", "python", "fetch", "postman"] : [""] {
             var arguments: [String: Any] = ["operation": operation, "id": tx.id.uuidString]
             if operation == "export_flows" { arguments["format"] = option }
             if operation == "copy_as_code" { arguments["language"] = option }
@@ -252,4 +276,19 @@ private func checkMCPGraphQLAutomation(_ test: CoreAssertions) throws {
         }
     }
     test.equal(tx.requestBody, original, "MCP GraphQL exports preserve the original captured body")
+    tx.requestBody = Data(base64Encoded: "H4sIAAAAAAACA6tWKkgsLi7PL0pRslJKr8os0C1OTS5KLVHSUUrMKy5PLVKyMjGqBQAzq+EHJgAAAA==")!
+    tx.requestHeaders.set(name: "Content-Encoding", value: "gzip")
+    let schemaData = try AutomationControl.execute(["operation": "export_flows", "id": tx.id.uuidString, "format": "openapi"], app: app, isMCP: true)
+    let openAPI = try JSONSerialization.jsonObject(with: schemaData) as? [String: Any]
+    let paths = openAPI?["paths"] as? [String: [String: [String: Any]]]
+    let body = paths?["/graphql"]?["post"]?["requestBody"] as? [String: Any]
+    let json = (body?["content"] as? [String: [String: Any]])?["application/json"]
+    let fields = (json?["schema"] as? [String: Any])?["properties"] as? [String: [String: Any]]
+    test.equal(fields?["password"]?["type"] as? String, "string", "OpenAPI retains credential property schemas")
+    test.equal(fields?["answer"]?["type"] as? String, "integer", "OpenAPI infers benign fields from the compressed sample")
+    test.equal((json?["example"] as? [String: Any])?["password"] as? String, MCPDataRedaction.marker,
+               "OpenAPI sanitizes the example before schema inference")
+    let components = openAPI?["components"] as? [String: Any]
+    let security = components?["securitySchemes"] as? [String: [String: Any]]
+    test.equal(security?["bearerAuth"]?["scheme"] as? String, "bearer", "MCP retains the authentication scheme")
 }

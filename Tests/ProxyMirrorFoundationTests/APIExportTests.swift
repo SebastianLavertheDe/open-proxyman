@@ -18,8 +18,9 @@ final class APIExportTests: XCTestCase {
     }
 
     func testOpenAPIPathQueryServersAndSecurity() throws {
+        let tags = [1: "&tag=single", 2: "&tag=a&tag=b"]
         let samples = (1...5).map { id in APIExchange(method: "GET",
-            url: "https://api.example.com:8443/api/users/\(id)?page=\(id)" + (id == 1 ? "&tag=a&tag=b" : ""),
+            url: "https://api.example.com:8443/api/users/\(id)?page=\(id)" + (tags[id] ?? ""),
             requestHeaders: [("Authorization", "Bearer never-export-this-token")], status: 200,
             responseHeaders: [("Content-Type", "application/json; charset=utf-8")],
             responseBody: Data("{\"id\":\(id),\"status\":\"active\"}".utf8)) }
@@ -29,9 +30,13 @@ final class APIExportTests: XCTestCase {
         let paths = try XCTUnwrap(document["paths"] as? [String: [String: [String: Any]]])
         let operation = try XCTUnwrap(paths["/{userId}"]?["get"])
         let parameters = try XCTUnwrap(operation["parameters"] as? [[String: Any]])
-        XCTAssertEqual(parameters.first { $0["name"] as? String == "page" }?["required"] as? Bool, true)
-        XCTAssertEqual(parameters.first { $0["name"] as? String == "tag" }?["required"] as? Bool, false)
-        XCTAssertEqual((parameters.first { $0["name"] as? String == "tag" }?["schema"] as? [String: Any])?["type"] as? String, "array")
+        let page = try XCTUnwrap(parameters.first { $0["name"] as? String == "page" })
+        XCTAssertEqual(page["required"] as? Bool, true)
+        XCTAssertEqual(page["example"] as? Int64, 1)
+        let tag = try XCTUnwrap(parameters.first { $0["name"] as? String == "tag" })
+        XCTAssertEqual(tag["required"] as? Bool, false)
+        XCTAssertEqual((tag["schema"] as? [String: Any])?["type"] as? String, "array")
+        XCTAssertEqual(tag["example"] as? [String], ["a", "b"])
         let data = try JSONSerialization.data(withJSONObject: document)
         XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("never-export-this-token"))
         XCTAssertNotNil((document["components"] as? [String: Any])?["securitySchemes"])

@@ -50,6 +50,16 @@ expect(source.fontSize == 12 && source.useMonospacedFont && !source.scrollBeyond
 expect(source.contentLayout == "vertical" && source.appIconStyle == "earth", "layout and icon defaults")
 expect(source.contentDividerIsVertical, "default Vertical layout separates Request and Response with a vertical divider")
 expect(source.autoStartRecording && !source.warnBeforeQuit && source.showUpdateNotifications, "launch defaults")
+expect(!source.signedUpdateChecksAtLaunch(updaterValue: false), "signed first launch respects the bundle default")
+source.showUpdateNotifications = true
+expect(source.signedUpdateChecksAtLaunch(updaterValue: false), "explicit opt-in migrates from a manual build")
+sourceDefaults.set(false, forKey: "SUEnableAutomaticChecks")
+expect(!source.signedUpdateChecksAtLaunch(updaterValue: false), "Sparkle opt-out wins over an older manual preference")
+source.showUpdateNotifications = false
+sourceDefaults.set(true, forKey: "SUEnableAutomaticChecks")
+expect(source.signedUpdateChecksAtLaunch(updaterValue: true), "Sparkle opt-in survives a stale manual preference")
+sourceDefaults.removeObject(forKey: "SUEnableAutomaticChecks")
+sourceDefaults.removeObject(forKey: AppSettings.Keys.showUpdateNotifications)
 expect(source.applicationLanguage == "system" && source.mcpEnabled && source.mcpRedactSensitiveData, "language and private MCP defaults")
 expect(!source.preserveOriginalHeaders && source.restorePreviousSystemProxy, "tool and proxy defaults")
 expect(source.captureLocalRequests, "system proxy captures loopback requests by default")

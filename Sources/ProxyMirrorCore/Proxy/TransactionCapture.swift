@@ -266,7 +266,6 @@ final class TransactionCapture: @unchecked Sendable {
     private var webSocketChunks: [WebSocketChunk] = []
     private var upgradedToWebSocket = false
     private var sseState: SSEBodyStream?
-    private var publishedSSECount = 0
     private var publishedSSETruncated = false
     private var publishedSSEIssue: CapturedFailure?
     private var publishedSSEDeferred = false
@@ -301,7 +300,8 @@ final class TransactionCapture: @unchecked Sendable {
     func setResponseHeadersForSSE(_ headers: HTTPHeaders) {
         loop.assertInEventLoop()
         if SSEStreamState.matches(headers.value(of: "content-type") ?? "") {
-            sseState = SSEBodyStream(headers: headers)
+            let reservation = transaction.captureReservation
+            sseState = SSEBodyStream(headers: headers, admit: { reservation?.reserveMetadata($0) ?? true })
         }
     }
 
@@ -323,20 +323,18 @@ final class TransactionCapture: @unchecked Sendable {
     }
 
     private func publishSSE() {
-        if let snapshot = sseState?.snapshot,
-           snapshot.events.count > publishedSSECount || snapshot.truncated != publishedSSETruncated ||
-            snapshot.issue != publishedSSEIssue || snapshot.deferred != publishedSSEDeferred {
-            let events = Array(snapshot.events.dropFirst(publishedSSECount))
-            publishedSSECount = snapshot.events.count
-            publishedSSETruncated = snapshot.truncated
-            publishedSSEIssue = snapshot.issue
-            publishedSSEDeferred = snapshot.deferred
-            onMain { [transaction] in
-                transaction.sseEvents.append(contentsOf: events)
-                transaction.sseEventsTruncated = snapshot.truncated
-                transaction.sseParseIssue = snapshot.issue
-                transaction.sseDecodingDeferred = snapshot.deferred
-            }
+        guard let stream = sseState else { return }
+        let events = stream.drainEvents()
+        let snapshot = stream.snapshot
+        guard !events.isEmpty || snapshot.truncated != publishedSSETruncated ||
+              snapshot.issue != publishedSSEIssue || snapshot.deferred != publishedSSEDeferred else { return }
+        publishedSSETruncated = snapshot.truncated
+        publishedSSEIssue = snapshot.issue
+        publishedSSEDeferred = snapshot.deferred
+        onMain { [transaction] in
+            transaction.receiveSSE(events, truncated: snapshot.truncated)
+            transaction.sseParseIssue = snapshot.issue
+            transaction.sseDecodingDeferred = snapshot.deferred
         }
     }
 

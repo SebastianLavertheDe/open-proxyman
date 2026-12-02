@@ -15,6 +15,7 @@ func checkSSEInspection(_ test: CoreAssertions) throws {
 
     let tx = Transaction()
     tx.host = "example.test"
+    tx.suspectedPinning = true
     tx.path = "/events"
     tx.statusCode = 200
     tx.state = .completed
@@ -27,6 +28,8 @@ func checkSSEInspection(_ test: CoreAssertions) throws {
     let encoded = try JSONEncoder().encode(session)
     let restored = try SessionFile.decode(encoded).records[0].transaction()
     test.equal(restored.sseEvents, tx.sseEvents, "Session preserves actual SSE events and arrival times")
+
+    test.expect(restored.suspectedPinning, "Native sessions preserve certificate pinning diagnostics")
 
     let directory = try makeCheckDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -41,6 +44,8 @@ func checkSSEInspection(_ test: CoreAssertions) throws {
     store.selectedIDs = [tx.id]
     test.equal(store.selectedTransactions.first?.sseEvents, tx.sseEvents,
                "Saved snapshot preserves SSE events without reopening a file")
+
+    test.expect(store.selectedTransactions.first?.suspectedPinning == true, "Saved copies preserve the pinning diagnostic")
 
     var saveComplete = false
     if store.finishSaving({ _ in saveComplete = true }) {
@@ -60,7 +65,7 @@ func checkSSEInspection(_ test: CoreAssertions) throws {
     let har = try JSONSerialization.data(withJSONObject: ExportService.buildHAR([tx]))
     let imported = try SessionFile.importHAR(har)[0]
     test.equal(imported.sseEvents.map(\.data), ["first", "second", "third"], "HAR import rebuilds SSE from the response body")
-    test.expect(imported.sseEvents.allSatisfy { $0.at == nil }, "HAR imports have no fabricated per-event timings")
+    test.equal(imported.sseEvents.map(\.at), tx.sseEvents.map(\.at), "Native HAR extensions preserve observed SSE event timings")
 
     let fixtures: [(String, String, String)] = [
         ("gzip", "H4sIAAAAAAAAA0pJLEm0UkjLLCou4eICAAAA//8=", "SwFzilOT8/NSuLgAaL6WWhsAAAA="),
@@ -120,6 +125,31 @@ func checkSSEInspection(_ test: CoreAssertions) throws {
     let importedGzip = try SessionFile.importHAR(gzipHAR)[0]
     test.equal(importedGzip.sseEvents.map(\.data), ["first", "second"], "HAR import recovers gzip SSE events without changing captured bytes")
     test.equal(importedGzip.responseBody, first + last, "SSE HAR reconstruction preserves the encoded response body")
+
+    let harObject = try JSONSerialization.jsonObject(with: gzipHAR) as! [String: Any]
+    let log = harObject["log"] as! [String: Any]
+    let entry = (log["entries"] as! [[String: Any]])[0]
+    let response = entry["response"] as! [String: Any]
+    let content = response["content"] as! [String: Any]
+    let entity = "data: first\n\ndata: second\n\n"
+    test.equal(content["text"] as? String, entity, "Standard HAR readers see the decompressed entity")
+    test.equal(content["size"] as? Int, entity.utf8.count, "HAR content size describes the decoded entity")
+
+    let externalEntry: [String: Any] = ["request": entry["request"]!,
+        "response": ["status": 200, "headers": response["headers"]!, "bodySize": (first + last).count,
+                     "content": ["size": entity.utf8.count, "text": entity, "mimeType": "text/event-stream"]]]
+    let externalHAR = try JSONSerialization.data(withJSONObject: ["log": ["entries": [externalEntry]]])
+    let external = try SessionFile.importHAR(externalHAR)[0]
+    test.equal(external.responseHeaders.value(of: "Content-Encoding"), "gzip", "HAR preserves the observed HTTP headers")
+    test.equal(external.responseBytes, (first + last).count, "HAR preserves wire size even when the body is already decoded")
+    test.expect(external.responseBodyIsDecoded && !external.responseTruncated, "Decoded external HAR content remains complete")
+    test.equal(InspectionBody.data(for: external, request: false, limit: 512), Data(entity.utf8), "Inspection reads external HAR content directly")
+    test.equal(external.sseEvents.map(\.data), ["first", "second"], "Imported decoded HAR bodies can recover SSE")
+    test.expect(external.sseEvents.allSatisfy { $0.at == nil }, "Standard HAR imports do not invent SSE event timings")
+    let nestedSession = SessionRecord(external).transaction()
+    test.expect(nestedSession.responseBodyIsDecoded, "Native snapshots preserve imported HAR representation")
+    let reexport = try JSONSerialization.data(withJSONObject: ExportService.buildHAR([external]))
+    test.expect(try SessionFile.importHAR(reexport)[0].responseBodyIsDecoded, "Re-exported external content stays decoded")
 
     let incomplete = SSEBodyRecovery.recover(first, headers: gzipHeaders, complete: true, truncated: false)
     test.expect(incomplete.issue != nil, "A completed HTTP body with an unfinished gzip stream reports the incomplete encoding")

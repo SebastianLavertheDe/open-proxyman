@@ -22,6 +22,7 @@ final class Transaction {
     var duration = 0.0
     var requestBytes = 0
     var responseBytes = 0
+    var responseTransferBytes: Int { responseBytes }
     var state = StubTransactionState.pending
 }
 struct RuleBackup: Codable { var organization: RuleOrganization? }

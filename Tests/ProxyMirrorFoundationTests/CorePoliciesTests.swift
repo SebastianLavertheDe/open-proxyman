@@ -3,6 +3,20 @@ import ProxyMirrorFoundation
 import XCTest
 
 final class CorePoliciesTests: XCTestCase {
+    func testDisablingCachePreservesWritePreconditions() {
+        let fields = HTTPHeaders([("If-None-Match", "*"), ("If-Unmodified-Since", "Tue, 01 Dec 2026 08:00:00 GMT"),
+                                  ("If-Modified-Since", "Tue, 01 Dec 2026 08:00:00 GMT"), ("Cache-Control", "max-age=42")])
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            var updated = fields
+            updated.disableRequestCaching(method: method)
+            let read = method == "GET" || method == "HEAD"
+            XCTAssertEqual(updated.value(of: "If-None-Match"), read ? nil : "*", method)
+            XCTAssertEqual(updated.contains("If-Modified-Since"), !read, method)
+            XCTAssertEqual(updated.value(of: "If-Unmodified-Since"), fields.value(of: "If-Unmodified-Since"), method)
+            XCTAssertEqual(updated.values(of: "Cache-Control"), ["no-cache, no-store"], method)
+        }
+    }
+
     func testHTTPFramingUsesOneBoundaryAndRejectsAmbiguity() throws {
         for fields in ["Content-Length: 1\r\nContent-Length: 2", "Content-Length: +1",
                        "Transfer-Encoding: chunked\r\nContent-Length: 0", "Transfer-Encoding: chunked, gzip"] {

@@ -46,6 +46,13 @@ func runReverseLoopbackTests(engine: ProxyEngine, upstream: UInt16, occupied: UI
 
     let nonOriginForm = try curl(["--request-target", "http://127.0.0.1:\(occupied)/", "-w", "%{http_code}"])
     eq(nonOriginForm.1, "400", "loopback: 反向代理只接受 origin-form")
+    let active = try ClientBootstrap(group: engine.group).connect(host: "127.0.0.1", port: Int(port)).wait()
+    defer { try? active.close().wait() }
+    try active.writeAndFlush(ByteBuffer(string: "GET /retained HTTP/1.1\r\n")).wait()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    _ = try RuleOrganizationStore.shared.createFolder(tool: "mapLocal", name: "Unrelated fixture")
+    RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+    check(active.isActive, "loopback: changing another tool's folders preserves an established reverse proxy connection")
     var folderDraft = RuleFolderEditingDraft(savedOrganization)
     let folder = try folderDraft.createFolder(tool: "reverse", name: "Reverse loopback fixture", parentID: nil)
     folderDraft.assign(ruleID: rule.id.uuidString, tool: "reverse", folderID: folder.id)

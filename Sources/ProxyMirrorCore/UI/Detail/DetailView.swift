@@ -225,7 +225,7 @@ private struct ContentSideView: View {
         }.filter { !$0.isEmpty && $0 != "identity" }
     }
     private var contentEncodings: [String] {
-        ContentCoding.inspectionEncodings(capturedData, declared: declaredContentEncodings)
+        !isRequest && tx.responseBodyIsDecoded ? [] : ContentCoding.inspectionEncodings(capturedData, declared: declaredContentEncodings)
     }
     private var isCompressed: Bool { !contentEncodings.isEmpty }
     private var unsupportedEncodings: Bool { !contentEncodings.allSatisfy({ ContentCoding.supported.contains($0) }) }
@@ -285,7 +285,7 @@ private struct ContentSideView: View {
     private var contentType: String { headers.value(of: "Content-Type") ?? "" }
     private var complete: Bool { isRequest ? tx.requestBodyComplete : tx.responseBodyComplete }
     private var truncated: Bool { isRequest ? tx.requestTruncated : tx.responseTruncated }
-    private var receivedBytes: Int { isRequest ? tx.requestBytes : tx.responseBytes }
+    private var receivedBytes: Int { isRequest ? tx.requestBytes : tx.responseTransferBytes }
     private var grpcMediaType: GRPCFrames.MediaType? {
         if let media = GRPCFrames.contentType(contentType) { return media }
         guard !isRequest, headers.contains("grpc-status") || trailers.contains("grpc-status") else { return nil }

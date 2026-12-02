@@ -24,7 +24,7 @@ struct TransactionSummaryView: View {
                     (Strings.Summary.startedAt, PresentationTime.string(from: tx.startedAt)),
                     (Strings.Detail.duration, tx.durationText),
                     (Strings.Summary.requestSize, PresentationNumbers.byteCount(Int64(max(tx.requestBytes, tx.requestBody.count)))),
-                    (Strings.Summary.responseSize, PresentationNumbers.byteCount(Int64(max(tx.responseBytes, tx.responseBody.count)))),
+                    (Strings.Summary.responseSize, PresentationNumbers.byteCount(Int64(tx.responseTransferBytes))),
                     (Strings.Summary.contentType, tx.contentType.isEmpty ? "—" : tx.contentType),
                 ])
                 if tx.scheme == "https" || tx.connectionDetails?.tlsVersion != nil || tx.connectionDetails?.clientTLSVersion != nil {

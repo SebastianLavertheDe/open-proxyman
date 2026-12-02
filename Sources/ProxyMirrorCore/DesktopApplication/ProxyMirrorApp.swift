@@ -44,8 +44,7 @@ struct ProxyMirrorMainApp: App {
             && appState.activeTool == nil && (NSApp.keyWindow?.firstResponder as? NSTextView)?.isEditable != true
     }
     private var exportTargets: [Transaction] {
-        let store = appState.activeStore
-        return store.selectedIDs.isEmpty ? store.visible : store.selectedTransactions
+        appState.activeStore.filteredExportTargets
     }
 
     private var appColorScheme: ColorScheme? {
@@ -349,6 +348,9 @@ struct ProxyMirrorMainApp: App {
                     .disabled(appState.activeStore.selectedIDs.isEmpty)
                 Button(Strings.Menus.asCsv) { ExportService.exportCSV(appState.activeStore.selectedTransactions) }
                     .disabled(appState.activeStore.selectedIDs.isEmpty)
+                if appState.activeStore.filteringCapturedValues {
+                    Text(Strings.Traffic.filteringCapturedValues)
+                }
                 Button(Strings.Menus.exportOpenapi) { ExportService.exportOpenAPI(exportTargets) }
                     .disabled(exportTargets.isEmpty)
                 Button(Strings.Menus.exportPostman) { ExportService.exportPostman(exportTargets) }
@@ -562,9 +564,9 @@ final class ProxyMirrorLifecycle: NSObject, NSApplicationDelegate {
             if alert.suppressionButton?.state == .on { state.settings.warnBeforeQuit = false }
         }
         guard flushRulesBeforeQuit() else { return .terminateCancel }
-        if state.store.finishSaving({ success in
-            guard success else {
-                self.cancelTerminationAfterSaveFailure(sender)
+        if state.finishSavingForQuit({ failure in
+            if let failure {
+                self.cancelTerminationAfterSaveFailure(sender, message: failure)
                 return
             }
             guard !state.systemProxyBusy else {
@@ -601,9 +603,9 @@ final class ProxyMirrorLifecycle: NSObject, NSApplicationDelegate {
         }
         // Capture restoration can outlive the first Saved flush. Recheck the
         // latest snapshot after every asynchronous wait before the final reply.
-        if state.store.finishSaving({ success in
-            guard success else {
-                self.cancelTerminationAfterSaveFailure(sender)
+        if state.finishSavingForQuit({ failure in
+            if let failure {
+                self.cancelTerminationAfterSaveFailure(sender, message: failure)
                 return
             }
             self.replyToTermination(sender, restored: true)
@@ -611,13 +613,13 @@ final class ProxyMirrorLifecycle: NSObject, NSApplicationDelegate {
         sender.reply(toApplicationShouldTerminate: flushRulesBeforeQuit())
     }
 
-    private func cancelTerminationAfterSaveFailure(_ sender: NSApplication) {
+    private func cancelTerminationAfterSaveFailure(_ sender: NSApplication, message: String) {
         let state = AppState.shared
-        state.markSavedErrorPresented()
+        if state.store.savedError == message { state.markSavedErrorPresented() }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = Strings.Settings.saveFailed
-        alert.informativeText = state.store.savedError ?? Strings.Settings.saveFailed
+        alert.informativeText = message
         alert.addButton(withTitle: Strings.Menus.cancel)
         alert.runModal()
         sender.reply(toApplicationShouldTerminate: false)

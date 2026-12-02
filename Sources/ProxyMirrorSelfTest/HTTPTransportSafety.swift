@@ -34,6 +34,15 @@ func runHTTPTransportSafetyChecks() {
             while result.value == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
             return String(decoding: result.value ?? Data(), as: UTF8.self)
         }
+        let unavailable = try ServerBootstrap(group: engine.group).bind(host: "127.0.0.1", port: 0).wait()
+        let unusedPort = unavailable.localAddress!.port!
+        try unavailable.close().wait()
+        let originalMITM = engine.mitmEnabled
+        engine.mitmEnabled = false
+        let (tunnel, failedConnect) = try client("CONNECT 127.0.0.1:\(unusedPort) HTTP/1.1\r\nHost: 127.0.0.1:\(unusedPort)\r\n\r\n")
+        check(wait(failedConnect).hasPrefix("HTTP/1.1 502"), "transport: refused raw CONNECT never acknowledges a successful tunnel")
+        try? tunnel.close().wait()
+        engine.mitmEnabled = originalMITM
         for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]"] {
             let (channel, result) = try client("GET http://\(host):\(engine.port)/self HTTP/1.1\r\nHost: \(host):\(engine.port)\r\nConnection: close\r\n\r\n")
             defer { try? channel.close().wait() }

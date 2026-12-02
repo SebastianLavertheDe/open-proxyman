@@ -77,9 +77,12 @@ jobs:
           set -euo pipefail
           bash Scripts/generate_localization.sh --check
           swift test -j 2 --filter ProxyMirrorFoundationTests
+          # The native self-test imports Core with @testable. Keep its binaries
+          # in the debug configuration alongside the scripting worker.
+          swift build -c debug -j 2 --product ProxyMirrorSelfTest
+          swift build -c debug -j 2 --product ProxyMirrorScriptWorker
+          .build/debug/ProxyMirrorSelfTest --core-unit
           Scripts/make_app.sh release
-          swift build -c release -j 2 --product ProxyMirrorSelfTest
-          .build/release/ProxyMirrorSelfTest --core-unit
           codesign --verify --deep --strict build_app/ProxyMirror.app
       - name: Notarize the application and disk image
         run: |
@@ -108,7 +111,7 @@ jobs:
           test -s release-artifacts/appcast.xml
           swiftc -swift-version 5 -parse-as-library Scripts/verify_release_appcast.swift -o "$RUNNER_TEMP/verify-appcast"
           "$RUNNER_TEMP/verify-appcast" release-artifacts/appcast.xml "release-artifacts/ProxyMirror-$PM_RELEASE_VERSION.dmg" "$PM_UPDATE_PUBLIC_KEY" "$PM_RELEASE_VERSION" "$PM_BUILD_NUMBER" "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/ProxyMirror-$PM_RELEASE_VERSION.dmg"
-          shasum -a 256 release-artifacts/*.dmg > release-artifacts/SHA256SUMS
+          (cd release-artifacts && shasum -a 256 *.dmg > SHA256SUMS && shasum -a 256 --check SHA256SUMS)
       - name: Publish release artifacts
         env:
           GH_TOKEN: ${{ github.token }}

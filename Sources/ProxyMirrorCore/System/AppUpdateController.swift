@@ -83,26 +83,32 @@ final class AppUpdateController: ObservableObject {
             // SPUUpdater.start() reports configuration errors instead of silently advertising readiness.
             try controller.updater.start()
             automaticUpdatesAvailable = true
+            let updater = controller.updater
+            let enabled = AppSettings.shared.signedUpdateChecksAtLaunch(updaterValue: updater.automaticallyChecksForUpdates)
+            if enabled != updater.automaticallyChecksForUpdates {
+                updater.automaticallyChecksForUpdates = enabled
+            }
+            reflectSignedUpdatePreference(updater.automaticallyChecksForUpdates)
             status = Strings.Errors.appUpdateControllerSparkleVerifiesSignedUpdatesAutomaticChecksDoNot
             controller.updater.publisher(for: \.canCheckForUpdates)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] value in self?.canCheckForUpdates = value }
                 .store(in: &subscriptions)
-            controller.updater.publisher(for: \.automaticallyChecksForUpdates)
+            updater.publisher(for: \.automaticallyChecksForUpdates, options: [.new])
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] value in self?.automaticallyChecksForUpdates = value }
+                .sink { [weak self, weak updater] _ in
+                    if let updater { self?.reflectSignedUpdatePreference(updater.automaticallyChecksForUpdates) }
+                }
                 .store(in: &subscriptions)
             controller.updater.publisher(for: \.lastUpdateCheckDate)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] value in self?.lastUpdateCheck = value }
                 .store(in: &subscriptions)
             canCheckForUpdates = controller.updater.canCheckForUpdates
-            automaticallyChecksForUpdates = controller.updater.automaticallyChecksForUpdates
             lastUpdateCheck = controller.updater.lastUpdateCheckDate
             #else
             startPublicChecks()
             #endif
-            updateNotificationPreference()
         } catch {
             automaticUpdatesAvailable = false
             canCheckForUpdates = true
@@ -125,15 +131,19 @@ final class AppUpdateController: ObservableObject {
 
     func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
         startIfConfigured()
-        #if canImport(Sparkle)
-        if automaticUpdatesAvailable, let sparkleController {
-            sparkleController.updater.automaticallyChecksForUpdates = enabled
-            automaticallyChecksForUpdates = sparkleController.updater.automaticallyChecksForUpdates
-        }
-        #endif
         if AppSettings.shared.showUpdateNotifications != enabled { AppSettings.shared.showUpdateNotifications = enabled }
         updateNotificationPreference()
     }
+
+    #if canImport(Sparkle)
+    private func reflectSignedUpdatePreference(_ enabled: Bool) {
+        lastNotificationPreference = enabled
+        automaticallyChecksForUpdates = enabled
+        if AppSettings.shared.showUpdateNotifications != enabled {
+            AppSettings.shared.showUpdateNotifications = enabled
+        }
+    }
+    #endif
 
     func updateNotificationPreference() {
         guard started else { return }
@@ -143,7 +153,7 @@ final class AppUpdateController: ObservableObject {
         #if canImport(Sparkle)
         if automaticUpdatesAvailable, let sparkleController {
             sparkleController.updater.automaticallyChecksForUpdates = enabled
-            automaticallyChecksForUpdates = enabled
+            reflectSignedUpdatePreference(sparkleController.updater.automaticallyChecksForUpdates)
             return
         }
         #endif

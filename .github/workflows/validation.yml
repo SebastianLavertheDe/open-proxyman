@@ -38,9 +38,10 @@ jobs:
           )
       - name: Verify process support against the container libc
         run: python3 Scripts/test_process_support.py
-      - name: Verify release metadata and language packaging
+      - name: Verify release metadata, update preferences and language packaging
         run: |
           python3 Scripts/test_release_configuration.py
+          python3 Scripts/test_preferences_models.py
           python3 Scripts/test_localization_packaging.py
       - name: Verify actual SwiftPM localization resources
         run: python3 Scripts/test_processed_localization.py

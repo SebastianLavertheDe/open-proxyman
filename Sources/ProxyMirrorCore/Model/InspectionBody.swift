@@ -46,7 +46,7 @@ enum InspectionBody {
     static func data(for tx: Transaction, request: Bool, limit: Int, prefix: Bool = false) -> Data? {
         guard !Task.isCancelled else { return nil }
         let limit = max(0, limit)
-        let headers = request ? tx.requestHeaders : tx.responseHeaders
+        let headers = request ? tx.requestHeaders : tx.responseBodyHeaders
         let encodings = headers.values(of: "Content-Encoding").flatMap { $0.split(separator: ",") }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty && $0 != "identity" }

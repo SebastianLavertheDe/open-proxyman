@@ -5,6 +5,7 @@ import Foundation
 func checkExportInteractions(_ test: CoreAssertions) throws {
     try checkAPIExports(test)
     try checkImportedTrafficMetrics(test)
+    try checkHARCaptureBounds(test)
     try checkDiffSnapshots(test)
     try checkCapturedFailurePersistence(test)
     checkMCPPreferencesRuntime(test)
@@ -77,4 +78,104 @@ func checkExportInteractions(_ test: CoreAssertions) throws {
         try ExportService.writeHAR([SessionRecord(tx)], to: invalid)
         test.expect(false, "HAR write failure must propagate")
     } catch { test.expect(true, "HAR write failure propagates") }
+    let snapshot = SessionFile(transactions: [tx], pinnedDomains: [], selected: [tx.id])
+    let library = directory.appendingPathComponent("library")
+    try FileManager.default.createDirectory(at: library, withIntermediateDirectories: false)
+    let saved = library.appendingPathComponent("saved.proxymirror")
+    let store = TrafficStore(sourceFolderFile: library.appendingPathComponent("folders.json"), savedFile: saved)
+    let isolated = AppState(launchServices: false, store: store)
+    func awaitSessionWrites() -> String? {
+        var finished = false
+        var error: String?
+        let waiting = isolated.finishSavingForQuit { result in
+            error = result
+            finished = true
+        }
+        test.expect(waiting, "Quit waits for queued explicit session saves")
+        let deadline = Date().addingTimeInterval(5)
+        while !finished, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        test.expect(finished, "Session write completion releases the quit waiter")
+        return error
+    }
+    let manual = directory.appendingPathComponent("manual.proxymirror")
+    isolated.writeSession(snapshot, to: manual)
+    test.expect(awaitSessionWrites() == nil, "A committed session permits quitting")
+    test.equal(try SessionFile.decode(Data(contentsOf: manual)).selected, [tx.id], "Quit waiter observes the committed file")
+    // A regular file cannot be used as a parent directory.
+    isolated.writeSession(snapshot, to: manual.appendingPathComponent("invalid.proxymirror"))
+    isolated.writeSession(snapshot, to: directory.appendingPathComponent("next.proxymirror"))
+    test.expect(awaitSessionWrites() != nil, "A later success does not hide an earlier write failure from quit")
+
+    // Keep a Saved snapshot dirty while a separate, writable manual save succeeds.
+    store.add(tx)
+    store.selectedIDs = [tx.id]
+    try FileManager.default.removeItem(at: library)
+    try Data().write(to: library)
+    store.saveSelection()
+    isolated.writeSession(snapshot, to: manual)
+    test.expect(awaitSessionWrites() != nil, "Quit waits for the failing Saved library before capture restoration")
+    try FileManager.default.removeItem(at: library)
+    isolated.writeSession(snapshot, to: manual)
+    test.expect(awaitSessionWrites() == nil, "Quit accepts both writes after the Saved location recovers")
+    test.equal(try SavedRequestFolderArchive.load(legacy: saved).archive.unfiled.map(\.id), [tx.id],
+               "Both the explicit document and the Saved library are committed before capture restoration")
+
+    func importedForm(mime: String, parameters: [[String: String]], size: Int,
+                      headers: [[String: String]] = []) throws -> Transaction {
+        let req: [String: Any] = ["method": "POST", "url": "https://forms.example.test/", "bodySize": size, "headers": headers,
+                                  "postData": ["mimeType": mime, "params": parameters] as [String: Any]]
+        let data = try JSONSerialization.data(withJSONObject: ["log": ["entries": [["request": req, "response": ["status": 200]]]]])
+        return try SessionFile.importHAR(data)[0]
+    }
+    let form = try importedForm(mime: "application/x-www-form-urlencoded", parameters: [
+        ["name": "a b", "value": "a+b&"], ["name": "a b", "value": ""], ["name": "x", "value": "雪"]], size: -1)
+    test.equal(form.replayRequestBody(), Data("a+b=a%2Bb%26&a+b=&x=%E9%9B%AA".utf8),
+               "HAR form parameters reconstruct ordered, repeatable, percent-encoded UTF-8 fields")
+    test.equal(form.requestHeaders.value(of: "Content-Type"), "application/x-www-form-urlencoded", "Form replay retains its MIME type")
+    let encodedForm = try importedForm(mime: "application/x-www-form-urlencoded", parameters: [["name": "x", "value": "one"]],
+                                      size: -1, headers: [["name": "Content-Encoding", "value": "gzip"]])
+    test.expect(!encodedForm.canReplay, "A form without its original compressed wire body cannot be replayed")
+    let multipart = try importedForm(mime: "multipart/form-data", parameters: [["name": "upload", "fileName": "file.bin"]], size: -1)
+    test.expect(!multipart.canReplay && multipart.requestTruncated, "Missing multipart file bytes cannot be replayed as an empty POST")
+
+}
+
+@MainActor
+private func checkHARCaptureBounds(_ test: CoreAssertions) throws {
+    let tx = Transaction()
+    tx.host = "capture.test"
+    tx.method = "POST"
+    tx.contentType = "text/plain"
+    tx.requestBody = Data("req".utf8)
+    tx.responseBody = Data("prefix".utf8)
+    tx.requestBytes = 1024
+    tx.responseBytes = 1024 * 1024
+    tx.requestBodyComplete = true
+    tx.responseBodyComplete = true
+    tx.requestTruncated = true
+    tx.responseTruncated = true
+
+    func roundTrip(_ label: String, expectedText: String, replayable: Bool) throws {
+        let har = ExportService.buildHAR([tx], redactSensitiveHeaders: false)
+        let entries = (har["log"] as! [String: Any])["entries"] as! [[String: Any]]
+        let response = entries[0]["response"] as! [String: Any]
+        let content = response["content"] as! [String: Any]
+        test.equal(content["size"] as? Int, 1024 * 1024, label + " reports the received identity entity size")
+        test.equal(response["bodySize"] as? Int, 1024 * 1024, label + " reports the same wire size")
+        test.equal(content["text"] as? String, expectedText, label + " exports only the retained bytes")
+        let restored = try SessionFile.importHAR(JSONSerialization.data(withJSONObject: har))[0]
+        test.expect(restored.responseTruncated, label + " preserves response truncation")
+        test.equal(restored.requestBodyComplete, tx.requestBodyComplete, label + " preserves upload completion")
+        test.equal(restored.requestTruncated, tx.requestTruncated, label + " preserves upload truncation")
+        test.equal(restored.canReplay, replayable, label + " preserves replay eligibility")
+    }
+    try roundTrip("Partially retained body", expectedText: "prefix", replayable: false)
+    tx.discardCapturedPayload()
+    try roundTrip("Reclaimed body", expectedText: "", replayable: false)
+    tx.requestBody = Data("full".utf8)
+    tx.requestBytes = 4
+    tx.requestTruncated = false
+    try roundTrip("Only the response was reclaimed", expectedText: "", replayable: true)
+    tx.requestBodyComplete = false
+    try roundTrip("Upload still in progress", expectedText: "", replayable: false)
 }

@@ -136,20 +136,32 @@ final class ReverseProxyController: ObservableObject {
     }
 
     func start(engine: ProxyEngine) {
-        stop()
+        if self.engine !== engine { stop() }
         self.engine = engine
         let enabled = rules.filter { $0.enabled && RuleOrganizationStore.shared.ruleIsEnabled(tool: "reverse", id: $0.id) }
         let localPorts = Set(enabled.map(\.listenPort)).union([engine.port])
+        var routes: [UInt16: ReverseProxyRoute] = [:]
+        errors = [:]
         for rule in enabled {
             do {
                 let route = try ReverseProxyRoute(rule)
-                guard listeners[route.listenPort] == nil else { throw ReverseProxyError.duplicatePort(route.listenPort) }
+                guard routes[route.listenPort] == nil else { throw ReverseProxyError.duplicatePort(route.listenPort) }
                 try validate(route, localPorts: localPorts)
-                let listener = try bind(route.listenPort, engine: engine)
-                listener.update(route)
-                listeners[route.listenPort] = listener
+                routes[route.listenPort] = route
             } catch {
                 errors[rule.listenPort] = error.localizedDescription
+            }
+        }
+        for port in Array(listeners.keys) where routes[port] == nil {
+            listeners.removeValue(forKey: port)?.close()
+        }
+        for (port, route) in routes {
+            do {
+                let listener = try listeners[port] ?? bind(port, engine: engine)
+                listener.update(route)
+                listeners[port] = listener
+            } catch {
+                errors[port] = error.localizedDescription
             }
         }
         listening = Set(listeners.keys)

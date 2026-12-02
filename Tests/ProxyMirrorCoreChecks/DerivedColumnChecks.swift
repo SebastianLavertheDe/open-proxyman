@@ -56,11 +56,38 @@ func checkDerivedColumns(_ test: CoreAssertions) throws {
     let noName = Transaction(); noName.path = "/ordinary"; noName.requestBodyComplete = true
     noName.requestBody = Data(#"{"plain":true}"#.utf8)
     store.loadArchive([named, noName], name: "derived")
+    store.selectManually([])
     store.filter.conditions = TrafficConditionGroup(conditions: [TrafficCondition(field: .graphql, comparison: .equals, value: "Changed")])
     test.expect(store.visible.count == 2 && store.filteringCapturedValues, "A cold filter retains provisional rows and reports progress")
+    test.expect(store.filteredExportTargets.isEmpty, "Filtered exports wait for provisional rows to resolve")
     test.expect(pump { _ = store.visible; return !store.filteringCapturedValues }, "Store automatically refilters when metadata arrives")
     test.equal(store.visible.map(\.id), [named.id], "Final positive filter preserves exact matching semantics")
+    test.equal(store.filteredExportTargets.map(\.id), [named.id], "Filtered exports contain only confirmed matches")
     store.filter.conditions = TrafficConditionGroup(conditions: [TrafficCondition(field: .graphql, comparison: .notEquals, value: "Changed")])
     test.expect(pump { _ = store.visible; return !store.filteringCapturedValues }, "Negative filter also settles")
     test.equal(store.visible.map(\.id), [noName.id], "Negative filter includes only the actual nonmatching rows")
+
+    store.resetFilters()
+    test.expect(store.filterMode == .archive && store.visible.count == 2, "Clearing archive filters keeps the archive as the source")
+    _ = store.displayedRows(sortedBy: .graphql, ascending: true)
+    values.clear()
+    _ = store.displayedRows(sortedBy: .graphql, ascending: true)
+    test.expect(pump {
+        let rows = store.displayedRows(sortedBy: .graphql, ascending: true).rows
+        return !store.sortingBodyValues && rows.map(\.id) == [noName.id, named.id]
+    }, "Interrupted GraphQL sorting retries and reorders a static archive after memory pressure")
+
+    named.responseBody = Data(base64Encoded: "H4sIAAAAAAACA6tWykxRsjI0MtZRyk0tLk5MT1WyUspIzcnJV6oFAFLkIOocAAAA")!
+    named.responseHeaders = HTTPHeaders([("Content-Encoding", "gzip")])
+    named.responseBodyComplete = true
+    store.filter.conditions = TrafficConditionGroup(conditions: [TrafficCondition(field: .responseBody, comparison: .contains, value: "hello")])
+    test.expect(store.visible.count == 2 && store.filteringCapturedValues && store.filteredExportTargets.isEmpty,
+                "A cold body filter defers decoding and does not export provisional rows")
+    test.expect(pump { _ = store.visible; return !store.filteringCapturedValues }, "Body search finishes without further capture activity")
+    test.equal(store.filteredExportTargets.map(\.id), [named.id], "Body workers match a decoded gzip response")
+    named.responseHeaders = HTTPHeaders()
+    named.responseBody = Data("replaced".utf8)
+    store.update(named)
+    test.expect(pump { _ = store.visible; return !store.filteringCapturedValues }, "Changing the body settles a fresh revision")
+    test.expect(store.filteredExportTargets.isEmpty, "A result from a superseded body revision cannot match")
 }

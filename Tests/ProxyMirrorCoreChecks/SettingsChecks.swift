@@ -9,6 +9,14 @@ func checkSettings(_ test: CoreAssertions) {
         try checkRuleMutations(test)
     } catch { test.expect(false, "External routing/rule mutation checks: \(error.localizedDescription)") }
     checkSystemBypassSettings(test)
+    test.expect(SystemProxySettings.action(for: .discover, known: false, ownsProxy: false) == .takeOver,
+                "A newly added network service is enrolled while capture is active")
+    for owned in [true, false] {
+        test.expect(SystemProxySettings.action(for: .discover, known: true, ownsProxy: owned) == .skip,
+                    "Network change notifications preserve existing services and external edits")
+    }
+    test.expect(SystemProxySettings.action(for: .updateBypass, known: true, ownsProxy: false) == .skip,
+                "Updating bypass settings preserves a service taken over by another app")
     let original: [String: Any] = ["HTTPEnable": 0, "HTTPProxy": "original", "HTTPPort": 8888]
     let current: [String: Any] = [
         "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 9090,

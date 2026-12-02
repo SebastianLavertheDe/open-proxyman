@@ -232,9 +232,8 @@ struct ComposeRequestView: View {
             components.percentEncodedQuery = parsedQuery.percentEncodedQuery
         }
         guard let target = components.string else { return nil }
-        let raw = "\(method) \(target) HTTP/1.1\n\(headers)\n\n\(bodyText)"
-        guard var request = ComposeService.parse(raw) else { return nil }
-        if let binaryBody { request.body = binaryBody }
+        let body = binaryBody ?? (bodyText.isEmpty ? nil : Data(bodyText.utf8))
+        guard var request = ComposeService.formRequest(method: method, url: target, headers: headers, body: body) else { return nil }
         request.timeoutSeconds = timeoutSeconds
         request.followRedirects = followRedirects
         return request

@@ -94,7 +94,11 @@ final class MCPServer {
         }
         if client == .codex {
             func literal(_ string: String) -> String {
-                String(decoding: (try? JSONEncoder().encode(string)) ?? Data("\"\"".utf8), as: UTF8.self)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.withoutEscapingSlashes]
+                let json = String(decoding: (try? encoder.encode(string)) ?? Data("\"\"".utf8), as: UTF8.self)
+                // TOML basic strings also require DEL to be escaped.
+                return json.replacingOccurrences(of: "\u{7f}", with: "\\u007f")
             }
             if transport == .http {
                 let headers = server["headers"] as? [String: String] ?? [:]

@@ -10,9 +10,16 @@ final class TrafficFilterPalette: ObservableObject {
     private var stored = Data()
     private var tests: [(String, (Transaction) -> PresentationPredicateResult)] = []
     private var changes: AnyCancellable?
+    private var derivedChanges: AnyCancellable?
+    private var awaitingDerivedValue = false
 
     init(defaults: UserDefaults = .standard) {
         reload(defaults)
+        derivedChanges = CustomColumnValues.shared.objectWillChange.sink { [weak self] in
+            guard let self, self.awaitingDerivedValue else { return }
+            self.awaitingDerivedValue = false
+            self.revision &+= 1
+        }
         changes = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.reload(defaults) }
@@ -32,6 +39,13 @@ final class TrafficFilterPalette: ObservableObject {
     }
 
     func highlight(for transaction: Transaction) -> String? {
-        tests.first { $0.1(transaction) == .matched }?.0
+        for (color, test) in tests {
+            switch test(transaction) {
+            case .matched: return color
+            case .pending: awaitingDerivedValue = true
+            case .notMatched: continue
+            }
+        }
+        return nil
     }
 }

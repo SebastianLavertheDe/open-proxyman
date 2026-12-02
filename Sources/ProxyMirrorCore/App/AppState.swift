@@ -8,7 +8,7 @@ import Combine
 final class AppState: ObservableObject, TrafficSink {
     static let shared = AppState()
 
-    let store = TrafficStore()
+    let store: TrafficStore
     let settings: AppSettings
     private let engineFactory: () -> ProxyEngine
     private let usesSharedRuntime: Bool
@@ -115,7 +115,8 @@ final class AppState: ObservableObject, TrafficSink {
     init(settings: AppSettings = .shared, engine: ProxyEngine? = nil,
          certificateAuthority: CertificateAuthority? = nil,
          certificateProvider: (@Sendable (String) -> CertificateAuthority.CustomChain?)? = nil,
-         launchServices: Bool = true) {
+         launchServices: Bool = true, store: TrafficStore? = nil) {
+        self.store = store ?? TrafficStore()
         self.settings = settings
         usesSharedRuntime = launchServices && engine == nil && certificateAuthority == nil
         ownsEngine = engine == nil && !usesSharedRuntime
@@ -142,10 +143,10 @@ final class AppState: ObservableObject, TrafficSink {
             customCertificateProvider = nil
         }
         recordingEnabled = settings.autoStartRecording
-        tabs = [store]
+        tabs = [self.store]
         observeActiveWorkspace()
-        store.maxTransactions = settings.maxTransactions
-        store.followLatest = settings.followLatest
+        self.store.maxTransactions = settings.maxTransactions
+        self.store.followLatest = settings.followLatest
         settingsChanges = settings.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -176,8 +177,9 @@ final class AppState: ObservableObject, TrafficSink {
         if hasExtension {
             Task { [weak self] in
                 guard let self else { return }
-                await self.transparentProxy.recover()
-                if self.settings.autoStartProxy { self.takeOverSystemProxyIfConfigured() }
+                if await self.transparentProxy.recover(), self.settings.autoStartProxy {
+                    self.takeOverSystemProxyIfConfigured()
+                }
             }
         }
         ProcessAttribution.shared.startPolling()
@@ -963,15 +965,59 @@ final class AppState: ObservableObject, TrafficSink {
     }
 
     private var sessionImports: [UUID: UUID] = [:]
+    private var pendingSessionWrites = 0
+    private var lastSessionWriteFailure: (id: UUID, message: String)?
+    private var sessionBatchStartFailureID: UUID?
+    private var sessionWriteWaiters: [(String?) -> Void] = []
+
+    /// Quit rechecks both explicit session files and the Saved library after asynchronous cleanup.
+    func finishSavingForQuit(_ completion: @escaping (String?) -> Void) -> Bool {
+        let previousFailure = lastSessionWriteFailure?.id
+        func resume(after failure: String?) {
+            if let failure {
+                completion(failure)
+            } else if let error = lastSessionWriteFailure, error.id != previousFailure {
+                completion(error.message)
+            } else if !finishSavingForQuit(completion) {
+                completion(nil)
+            }
+        }
+        if pendingSessionWrites > 0 {
+            sessionWriteWaiters.append(resume)
+            return true
+        }
+        return store.finishSaving { [self] success in
+            resume(after: success ? nil : (store.savedError ?? Strings.Settings.saveFailed))
+        }
+    }
 
     func saveSession(onlySelection: Bool = false) {
         let workspace = activeStore
         guard let url = SessionFile.selectSaveFile() else { return }
         let snapshot = workspace.session(onlySelection: onlySelection, pinned: pinnedDomains)
+        writeSession(snapshot, to: url)
+    }
+
+    func writeSession(_ snapshot: SessionFile, to url: URL) {
+        if pendingSessionWrites == 0 { sessionBatchStartFailureID = lastSessionWriteFailure?.id }
+        pendingSessionWrites += 1
         let redact = settings.redactSensitiveHeaders
-        SessionFile.fileQueue.async { [weak self] in
-            do { try snapshot.write(to: url, redactSensitiveHeaders: redact) }
-            catch { DispatchQueue.main.async { [weak self] in self?.systemProxyMessage = LocalizedErrorPresentation.message(for: error) } }
+        SessionFile.fileQueue.async {
+            let result = Result { try snapshot.write(to: url, redactSensitiveHeaders: redact) }
+            DispatchQueue.main.async { [self] in
+                if case .failure(let error) = result {
+                    let message = LocalizedErrorPresentation.message(for: error)
+                    systemProxyMessage = message
+                    lastSessionWriteFailure = (UUID(), message)
+                }
+                pendingSessionWrites -= 1
+                if pendingSessionWrites == 0 {
+                    let waiters = sessionWriteWaiters
+                    let failure = lastSessionWriteFailure?.id == sessionBatchStartFailureID ? nil : lastSessionWriteFailure?.message
+                    sessionWriteWaiters.removeAll()
+                    for waiter in waiters { waiter(failure) }
+                }
+            }
         }
     }
 

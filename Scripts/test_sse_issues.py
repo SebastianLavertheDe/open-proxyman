@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from foundation_test_support import build_foundation_module
+from foundation_test_support import build_foundation_module, zlib_compiler_flags
 from check_localization import load_strings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +28,20 @@ func check(_ value: @autoclosure () -> Bool, _ message: String) {
     precondition(value(), message); count += 1
 }
 let english = ProcessInfo.processInfo.environment["PM_SETTINGS_LANGUAGE"] == "en"
+let eventWire = Data("data: sample\n\n".utf8)
+let eventCharge = SSEEvent(index: 0, event: "message", data: "sample", id: nil, retry: nil, at: nil).captureCost
+var available = eventCharge * 2
+let budgeted = SSEBodyStream(headers: HTTPHeaders(), admit: { cost in
+    guard cost <= available else { return false }
+    available -= cost
+    return true
+})
+budgeted.append(eventWire)
+check(budgeted.drainEvents().map(\.index) == [0], "First admitted event drains once")
+budgeted.append(eventWire)
+check(budgeted.drainEvents().map(\.index) == [1], "Draining preserves monotonic event indices")
+budgeted.append(eventWire)
+check(budgeted.snapshot.truncated && budgeted.drainEvents().isEmpty && available == 0, "An exhausted capture budget stops retaining parsed events")
 let unsupported = SSEBodyStream(headers: HTTPHeaders([("Content-Encoding", "compress")]))
 check(unsupported.issue?.code == "sse_encoding_unsupported", "Unsupported encoding retains its identity")
 check(unsupported.issue?.arguments == ["compress"], "Encoding parameter remains original content")
@@ -120,6 +134,7 @@ final class Transaction {
     var isSSE = true
     var responseBody = Data()
     var responseHeaders = HTTPHeaders()
+    var responseBodyHeaders: HTTPHeaders { responseHeaders }
     var responseBodyComplete = false
     var responseTruncated = false
     var state = State.completed
@@ -164,19 +179,14 @@ def main():
         error_enum = pacing[pacing.index("    enum QueueError:"):pacing.index("    private struct Pending")]
         (sources / "PacingError.swift").write_text("import Foundation\nfinal class BytePacingQueue {\n" + error_enum + "}\n")
         (sources / "main.swift").write_text("@_exported import ProxyMirrorFoundation\n" + MAIN)
-        zlib = directory / "zlib"
-        zlib.mkdir()
-        (zlib / "shim.h").write_text("#include <zlib.h>\n")
-        (zlib / "module.modulemap").write_text('module zlib [system] { header "shim.h" export * }\n')
         resources = directory / "Resources.bundle"
         shutil.copytree(ROOT / "Sources/ProxyMirrorCore/Resources", resources)
         if sys.platform != "darwin":
             for strings in resources.rglob("*.strings"):
                 strings.write_bytes(plistlib.dumps(load_strings(strings)))
         executable = directory / "sse-issues"
-        zlib_flags = ["-I", str(args.zlib_include)] if args.zlib_include else []
-        zlib_flags += ["-Xlinker", str(args.zlib_library)] if args.zlib_library else ["-lz"]
-        subprocess.run([args.swiftc, "-swift-version", "5", *flags, "-I", str(zlib), *zlib_flags,
+        zlib_flags = zlib_compiler_flags(directory, args.zlib_include, args.zlib_library)
+        subprocess.run([args.swiftc, "-swift-version", "5", *flags, *zlib_flags,
                         *map(str, sorted(sources.glob("*.swift"))), "-o", str(executable)],
                        cwd=directory, check=True, timeout=180)
         for language in ("en", "zh-Hans"):

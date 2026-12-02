@@ -78,7 +78,7 @@ enum TrafficDiffDocument {
             : "\(transaction.responseVersion) \(transaction.statusText)")
         return Identity(owner: ObjectIdentifier(transaction), startLine: start,
             headers: bodyOnly ? [] : headers.pairs.map { .init($0.name, $0.value) },
-            encodings: headers.values(of: "Content-Encoding").flatMap { $0.split(separator: ",") }
+            encodings: (request ? headers : transaction.responseBodyHeaders).values(of: "Content-Encoding").flatMap { $0.split(separator: ",") }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty && $0 != "identity" },
             includesBody: !headersOnly,
             revision: headersOnly ? 0 : (request ? transaction.requestBodyRevision : transaction.responseBodyRevision),

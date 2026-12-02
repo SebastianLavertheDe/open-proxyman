@@ -16,6 +16,26 @@ func checkCertificates(_ test: CoreAssertions) throws {
     let authority = CertificateAuthority(storageDirectory: dir)
     try authority.ensureCA()
     let originalPEM = try authority.caPEM()
+    let damagedDir = dir.appendingPathComponent("damaged")
+    let damaged = CertificateAuthority(storageDirectory: damagedDir)
+    try damaged.ensureCA()
+    let originalKey = try Data(contentsOf: damaged.caKeyPath)
+    let otherKey = try Data(contentsOf: authority.caKeyPath)
+    let savedCertificate = try Data(contentsOf: damaged.caCertPath)
+    for invalidKey in [nil, Data("broken".utf8), otherKey] as [Data?] {
+        if let invalidKey { try invalidKey.write(to: damaged.caKeyPath) }
+        else { try FileManager.default.removeItem(at: damaged.caKeyPath) }
+        let reopened = CertificateAuthority(storageDirectory: damagedDir)
+        do {
+            try reopened.ensureCA()
+            test.expect(false, "Existing incomplete or mismatched CA must require recovery")
+        } catch {
+            test.equal(try Data(contentsOf: damaged.caCertPath), savedCertificate, "Loading a damaged identity preserves the certificate")
+            test.equal(try? Data(contentsOf: damaged.caKeyPath), invalidKey, "Loading a damaged identity preserves its key file")
+        }
+    }
+    try originalKey.write(to: damaged.caKeyPath)
+    try CertificateAuthority(storageDirectory: damagedDir).ensureCA()
 
     // 构造第二把自签 CA
     let key = P256.Signing.PrivateKey()

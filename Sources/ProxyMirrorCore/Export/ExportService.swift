@@ -70,6 +70,7 @@ enum ExportService {
                 req["postData"] = post
             }
             req["_truncated"] = tx.requestTruncated
+            if !tx.requestBodyComplete { req["_proxyMirrorBodyComplete"] = false }
             let qpairs = tx.query.split(separator: "&").map { p -> [String: String] in
                 let kv = p.split(separator: "=", maxSplits: 1)
                 return ["name": kv.first.map(String.init) ?? "", "value": kv.count > 1 ? String(kv[1]) : ""]
@@ -83,16 +84,9 @@ enum ExportService {
             resp["httpVersion"] = tx.responseVersion
             resp["headers"] = harHeaders(tx.responseHeaders)
             if tx.responseTrailers.count > 0 { resp["_trailers"] = harHeaders(tx.responseTrailers) }
-            let responseText = tx.contentType.lowercased().hasPrefix("application/grpc") ? nil : String(data: tx.responseBody, encoding: .utf8)
-            var content: [String: Any] = [
-                "size": max(tx.responseBytes, tx.responseBody.count),
-                "mimeType": tx.contentType,
-                "text": responseText ?? tx.responseBody.base64EncodedString(),
-            ]
-            if responseText == nil { content["encoding"] = "base64" }
-            resp["content"] = content
+            resp["content"] = harContent(tx)
             resp["headersSize"] = -1
-            resp["bodySize"] = max(tx.responseBytes, tx.responseBody.count)
+            resp["bodySize"] = tx.responseTransferBytes
             if let error = tx.errorText, !error.isEmpty { resp["_error"] = error }
             if let failure = tx.failure {
                 resp["_proxyMirrorFailure"] = ["code": failure.code, "arguments": failure.arguments,
@@ -105,6 +99,9 @@ enum ExportService {
                 }
             }
             resp["_truncated"] = tx.responseTruncated
+            if tx.responseBodyComplete != (resp["_error"] == nil) {
+                resp["_proxyMirrorBodyComplete"] = tx.responseBodyComplete
+            }
             if let original = tx.originalURL { entry["_originalURL"] = original }
             if let protocolName = tx.upstreamProtocol { entry["_upstreamProtocol"] = protocolName }
             if !tx.comment.isEmpty { entry["comment"] = tx.comment }
@@ -132,6 +129,37 @@ enum ExportService {
             ]
         ]
         return (redactSensitiveHeaders ?? AppSettings.shared.redactSensitiveHeaders) ? ExportRedaction.har(har) : har
+    }
+
+    private static func harContent(_ tx: Transaction) -> [String: Any] {
+        let body = tx.responseBody
+        var content: [String: Any] = ["mimeType": tx.contentType]
+        let encodings = SSEBodyStream.encodings(tx.responseHeaders)
+        let entity: Data
+        if tx.responseBodyIsDecoded {
+            content["_proxyMirrorDecoded"] = true
+            entity = body
+        } else if !encodings.isEmpty, !body.isEmpty || tx.responseBytes > 0 || tx.responseTruncated {
+            // Preserve available wire bytes for native re-import, including partial or unsupported encodings.
+            content["_proxyMirrorWireBody"] = body.base64EncodedString()
+            guard !body.isEmpty, !tx.responseTruncated, tx.responseBodyComplete,
+                  case .success(let decoded)? = ContentCoding.decodeIfCompressed(body, encodings: encodings) else {
+                content["size"] = -1
+                return content
+            }
+            entity = decoded.0
+            content["compression"] = entity.count - body.count
+        } else {
+            entity = body
+        }
+        content["size"] = encodings.isEmpty ? max(entity.count, tx.responseBytes) : entity.count
+        if !tx.contentType.lowercased().hasPrefix("application/grpc"), let text = String(data: entity, encoding: .utf8) {
+            content["text"] = text
+        } else {
+            content["text"] = entity.base64EncodedString()
+            content["encoding"] = "base64"
+        }
+        return content
     }
 
     private static func harHeaders(_ headers: HTTPHeaders) -> [[String: String]] {
@@ -221,8 +249,9 @@ enum RepeatService {
                        onResult: @escaping (Transaction) -> Void) {
         guard var request = ComposeService.replayRequest(from: tx) else { return }
         if runtime.noCacheOnRepeat {
-            request.headers.removeAll { ["cache-control", "pragma", "if-none-match", "if-modified-since"].contains($0.0.lowercased()) }
-            request.headers += [("Cache-Control", "no-cache, no-store"), ("Pragma", "no-cache")]
+            var fields = HTTPHeaders(request.headers)
+            fields.disableRequestCaching(method: request.method)
+            request.headers = fields.pairs
         }
         pending.append(Request(parsed: request, runtime: runtime, proxyPort: proxyPort, onResult: onResult))
         startPending()

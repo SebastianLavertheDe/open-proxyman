@@ -101,4 +101,31 @@ func checkCapture(_ test: CoreAssertions) {
     let following = Transaction(captureBudget: pendingBudget)
     following.appendResponseBody(Data([14, 15, 16, 17]))
     test.equal(following.responseBody, Data([14, 15, 16, 17]), "Dropped pending bytes return their charge after publication")
+    let eventData = Data("data: captured\n\n".utf8)
+    let cost = SSEEvent(index: 0, event: "message", data: "captured", id: nil, retry: nil, at: nil).captureCost
+    let sseBudget = CaptureBudget(limit: eventData.count + cost)
+    let eventTx = Transaction(captureBudget: sseBudget)
+    let eventCapture = TransactionCapture(transaction: eventTx, on: loop)
+    let headers = HTTPHeaders([("Content-Type", "text/event-stream")])
+    eventCapture.setResponseHeadersForSSE(headers)
+    eventCapture.append(eventData, direction: .downstream)
+    eventCapture.flush()
+    test.equal(eventTx.sseEvents.map(\.data), ["captured"], "Budget admits both SSE wire bytes and a parsed event")
+    let blocked = Transaction(captureBudget: sseBudget)
+    blocked.appendRequestBody(Data([1]))
+    test.expect(blocked.requestBody.isEmpty, "Active SSE metadata occupies the remaining shared budget")
+    eventTx.state = .completed
+    let renewed = Transaction(captureBudget: sseBudget)
+    renewed.appendResponseBody(Data(repeating: 1, count: eventData.count + cost))
+    test.expect(eventTx.sseEvents.isEmpty && eventTx.sseEventsTruncated, "Eviction clears retained SSE event data")
+    test.equal(renewed.responseBody.count, eventData.count + cost, "Eviction recovers both wire and parsed event capacity")
+
+    let limitedTx = Transaction(captureBudget: CaptureBudget(limit: eventData.count))
+    let limitedCapture = TransactionCapture(transaction: limitedTx, on: loop)
+    limitedCapture.setResponseHeadersForSSE(headers)
+    limitedCapture.append(eventData, direction: .downstream)
+    limitedCapture.flush()
+    test.expect(limitedTx.sseEvents.isEmpty && limitedTx.sseEventsTruncated, "No metadata capacity reports truncation")
+    test.equal(limitedTx.responseBody, eventData, "SSE metadata truncation does not corrupt captured wire bytes")
+
 }

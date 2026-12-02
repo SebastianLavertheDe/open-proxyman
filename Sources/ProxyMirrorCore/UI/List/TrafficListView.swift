@@ -119,7 +119,7 @@ enum TrafficColumn: Hashable, Identifiable {
         case .time: return String(tx.startedAt.timeIntervalSince1970)
         case .duration: return String(format: "%016.4f", tx.duration)
         case .request: return String(max(tx.requestBytes, tx.requestBody.count))
-        case .response: return String(max(tx.responseBytes, tx.responseBody.count))
+        case .response: return String(tx.responseTransferBytes)
         case .ssl: return tx.isTLSIntercepted ? "1" : "0"
         case .edited: return tx.originalURL == nil ? "0" : "1"
         case .comment: return tx.comment
@@ -157,8 +157,8 @@ enum TrafficColumn: Hashable, Identifiable {
         case .duration: return compare(lhs.duration, rhs.duration)
         case .request: return compare(max(lhs.requestBytes, lhs.requestBody.count),
                                       max(rhs.requestBytes, rhs.requestBody.count))
-        case .response: return compare(max(lhs.responseBytes, lhs.responseBody.count),
-                                       max(rhs.responseBytes, rhs.responseBody.count))
+        case .response: return compare(lhs.responseTransferBytes,
+                                       rhs.responseTransferBytes)
         default:
             let order = sortKey(lhs).localizedStandardCompare(sortKey(rhs))
             if order == .orderedSame { return lhs.seq < rhs.seq }
@@ -365,9 +365,11 @@ struct TrafficListView: View {
     private var emptyState: some View {
         VStack(spacing: 8) {
             Image(systemName: "tray").font(.system(size: 26))
-            if store.hasLiveTransactions {
+            if store.hasSourceTransactions {
                 Text(Strings.Traffic.noRequestsMatchTheCurrentFilters)
                 Button(Strings.Traffic.clearFilters) { store.resetFilters() }
+            } else if store.filterMode == .archive || store.isBrowsingSavedRequests {
+                Text(Strings.Tools.noRequestsInTheCurrentScope)
             } else {
                 Text(appState.proxyRunning ? Strings.Traffic.waitingForTraffic(ProxyEngine.shared.listenAddress)
                      : Strings.Traffic.startListeningToCaptureRequests)

@@ -60,32 +60,32 @@ extension ExportService {
         let transaction = record.transaction()
         func headers(_ value: HTTPHeaders) -> [(String, String)] {
             let source = value.pairs.map { ($0.name, $0.value) }
-            return ExportRedaction.headers(source, redact: redact).enumerated().map { index, pair in
+            guard redact else { return source }
+            return source.map { name, value in
                 // Preserve the scheme so OpenAPI can declare bearer security
                 // and Postman can lift a shared placeholder into collection auth.
-                if redact, pair.0.caseInsensitiveCompare("Authorization") == .orderedSame,
-                   source[index].1.lowercased().hasPrefix("bearer ") { return (pair.0, "Bearer <redacted>") }
-                return pair
+                if name.caseInsensitiveCompare("Authorization") == .orderedSame,
+                   value.lowercased().hasPrefix("bearer ") { return (name, "Bearer <redacted>") }
+                return (name, MCPDataRedaction.headerValue(name, value: value))
             }
         }
-        func body(_ data: Data, headers: HTTPHeaders) -> Data {
+        func body(_ data: Data, headers: HTTPHeaders, alreadyDecoded: Bool = false) -> Data {
             var output = data
-            if decode {
+            if decode && !alreadyDecoded {
                 let encodings = ContentCoding.inspectionEncodings(data, declared: headers.values(of: "Content-Encoding"))
                 if case .success(let value)? = ContentCoding.decodeIfCompressed(data, encodings: encodings) { output = value.0 }
             }
             guard redact else { return output }
-            if let text = String(data: output, encoding: .utf8) { return Data(MCPDataRedaction.text(text).utf8) }
             // Opaque data cannot be inspected for embedded credentials. Do not
             // publish a binary body while privacy redaction is enabled.
-            return Data()
+            return Data((MCPDataRedaction.textBody(output) ?? "").utf8)
         }
         return APIExchange(method: record.method,
             url: redact ? MCPDataRedaction.text(transaction.fullURL) : transaction.fullURL,
             requestHeaders: headers(record.requestHeaders),
             requestBody: body(record.requestBody, headers: record.requestHeaders), status: record.statusCode,
             responseHeaders: headers(record.responseHeaders),
-            responseBody: body(record.responseBody, headers: record.responseHeaders),
+            responseBody: body(record.responseBody, headers: record.responseHeaders, alreadyDecoded: transaction.responseBodyIsDecoded),
             requestComplete: record.requestBodyComplete && !record.requestTruncated,
             responseComplete: record.responseBodyComplete && !record.responseTruncated)
     }

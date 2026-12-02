@@ -16,7 +16,7 @@ enum TrafficColumnPresentation {
         case .time: return tx.timeText
         case .duration: return tx.state == .pending || tx.state == .awaiting ? "–" : tx.durationText
         case .request: return size(max(tx.requestBytes, tx.requestBody.count))
-        case .response: return size(max(tx.responseBytes, tx.responseBody.count))
+        case .response: return size(tx.responseTransferBytes)
         case .ssl, .edited: return ""
         case .comment: return tx.comment
         case .tools: return tx.ruleMatches.joined(separator: ", ")

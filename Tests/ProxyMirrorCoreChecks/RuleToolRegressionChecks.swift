@@ -95,9 +95,23 @@ func checkTunnelRuleEnforcement(_ test: CoreAssertions) throws {
         engine.recordingEnabled = previousRecording
         engine.sink = previousSink
     }
-    engine.mitmEnabled = false
     engine.recordingEnabled = true
     engine.sink = sink
+    engine.mitmEnabled = true
+    for acceptedHello in [false, true] {
+        let conn = ConnState(engine: engine)
+        conn.transparentFlow = TransparentProxyFlow(host: "192.0.2.7", port: 443, address: "192.0.2.7", application: nil)
+        let handler = ProxyConnectionHandler(conn: conn)
+        let channel = EmbeddedChannel(handler: handler)
+        try channel.connect(to: SocketAddress(ipAddress: "127.0.0.1", port: 54321)).wait()
+        handler.beginTransparentFlow()
+        test.equal(sink.records.last?.state, .awaiting, "CONNECT waits for ClientHello")
+        if acceptedHello { handler.clientHelloResolved(mitmHost: "connect.example.test") }
+        _ = try? channel.finish()
+        test.equal(sink.records.last?.state, acceptedHello ? .completed : .failed,
+                   "A disconnect terminates only the pending CONNECT")
+    }
+    engine.mitmEnabled = false
     for blocks in [true, false] {
         let conn = ConnState(engine: engine)
         let snapshot = RulesSnapshot(blockList: blocks ? [block] : [], allowList: blocks ? [] : [allow])
@@ -145,7 +159,9 @@ func checkTunnelRuleEnforcement(_ test: CoreAssertions) throws {
         let pool = HTTP2UpstreamPool(downstream: parent, listenerPort: engine.port)
         let handler = HTTP2ProxyStream(engine: engine, pool: pool, authorityHost: "blocked.example.test", authorityPort: 443,
                                       client: nil, clientApplication: nil, requestRules: { snapshot })
-        let stream = EmbeddedChannel(handler: handler)
+        let ending = DelayedResponseEnd()
+        let stream = EmbeddedChannel(handler: ending)
+        try stream.pipeline.syncOperations.addHandler(handler)
         try stream.connect(to: SocketAddress(ipAddress: "127.0.0.1", port: 54323)).wait()
         let head = NIOHTTP1.HTTPRequestHead(version: .http1_1, method: .GET, uri: "/",
                                           headers: NIOHTTP1.HTTPHeaders([("host", "blocked.example.test")]))
@@ -159,9 +175,27 @@ func checkTunnelRuleEnforcement(_ test: CoreAssertions) throws {
         test.equal(observedStatus, action.statusCode, "HTTP/2 returns only the selected Block status")
         if action == .disconnect {
             test.expect(!wroteResponse && !stream.isActive, "HTTP/2 disconnect closes only the stream with no response")
+        } else if let transaction = sink.records.last {
+            test.equal(transaction.state, .awaiting, "HTTP/2 capture waits for the downstream END_STREAM write")
+            test.expect(!transaction.responseBodyComplete, "HTTP/2 response is incomplete while its final write is pending")
+            ending.promise?.fail(ChannelError.ioOnClosedChannel)
+            test.equal(transaction.state, .failed, "Failed HTTP/2 final write marks capture failed")
         }
         test.equal(sink.records.last?.statusCode, Optional(action.statusCode ?? 0), "HTTP/2 Block capture is published, including disconnects")
         _ = try? stream.finish()
         _ = try? parent.finish()
+    }
+}
+
+private final class DelayedResponseEnd: ChannelOutboundHandler {
+    typealias OutboundIn = HTTPServerResponsePart
+    var promise: EventLoopPromise<Void>?
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        if case .end = unwrapOutboundIn(data) {
+            self.promise = promise
+        } else {
+            context.write(data, promise: promise)
+        }
     }
 }

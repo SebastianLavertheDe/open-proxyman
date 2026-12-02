@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tempfile
 
-from foundation_test_support import build_foundation_module
+from foundation_test_support import build_foundation_module, zlib_compiler_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 BOUNDARY = '''
@@ -101,14 +101,9 @@ def main():
         shutil.copy2(ROOT / "Sources/ProxyMirrorCore/UI/Detail/ContentCoding.swift", directory / "ContentCoding.swift")
         (directory / "Boundary.swift").write_text(BOUNDARY)
         (directory / "main.swift").write_text(main_source)
-        zlib = directory / "zlib"
-        zlib.mkdir()
-        (zlib / "shim.h").write_text("#include <zlib.h>\n")
-        (zlib / "module.modulemap").write_text('module zlib [system] { header "shim.h" export * }\n')
-        libraries = ["-Xlinker", str(args.zlib_library)] if args.zlib_library else ["-lz"]
-        include = ["-I", str(args.zlib_include)] if args.zlib_include else []
+        zlib_flags = zlib_compiler_flags(directory, args.zlib_include, args.zlib_library)
         binary = directory / "body-inspection"
-        subprocess.run([args.swiftc, "-swift-version", "5", *flags, "-I", str(zlib), *include, *libraries,
+        subprocess.run([args.swiftc, "-swift-version", "5", *flags, *zlib_flags,
                         str(directory / "ContentCoding.swift"), str(directory / "Boundary.swift"),
                         str(directory / "main.swift"), "-o", str(binary)], cwd=directory, check=True, timeout=180)
         subprocess.run([str(binary)], cwd=directory, check=True, timeout=30)

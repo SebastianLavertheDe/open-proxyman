@@ -18,6 +18,8 @@ struct SessionRecord: Codable, Sendable {
     let statusReason: String
     let errorText: String?
     let failure: CapturedFailure?
+    let suspectedPinning: Bool?
+    let responseBodyIsDecoded: Bool?
     let isTLSIntercepted: Bool
     let isTunnel: Bool
     let isWebSocket: Bool
@@ -78,6 +80,8 @@ struct SessionRecord: Codable, Sendable {
         statusReason = tx.statusReason
         errorText = tx.errorText
         failure = tx.failure
+        suspectedPinning = tx.suspectedPinning ? true : nil
+        responseBodyIsDecoded = tx.responseBodyIsDecoded ? true : nil
         isTLSIntercepted = tx.isTLSIntercepted
         isTunnel = tx.isTunnel
         isWebSocket = tx.isWebSocket
@@ -139,6 +143,8 @@ struct SessionRecord: Codable, Sendable {
         tx.statusReason = statusReason
         tx.errorText = errorText
         if let failure { tx.setFailure(failure) }
+        tx.suspectedPinning = suspectedPinning ?? false
+        tx.responseBodyIsDecoded = responseBodyIsDecoded ?? false
         tx.isTLSIntercepted = isTLSIntercepted
         tx.isTunnel = isTunnel
         tx.isWebSocket = isWebSocket
@@ -189,7 +195,7 @@ struct SessionRecord: Codable, Sendable {
 
     func validatedMetrics() throws -> ImportedTrafficMetrics {
         try ImportedTrafficMetrics(requestBytes: requestBytes, responseBytes: responseBytes,
-                                   capturedRequest: requestBody.count, capturedResponse: responseBody.count,
+                                   capturedRequest: requestBody.count, capturedResponse: responseBodyIsDecoded == true ? 0 : responseBody.count,
                                    durationSeconds: duration)
     }
 }
@@ -329,21 +335,44 @@ struct SessionFile: Codable, Sendable {
             tx.requestVersion = entry.request.httpVersion ?? ""
             tx.responseVersion = entry.response.httpVersion ?? ""
             tx.upstreamProtocol = entry._upstreamProtocol
-            tx.requestBody = try entry.request.postData?.bytes() ?? Data()
-            tx.responseBody = try entry.response.content?.bytes() ?? Data()
+            let post = entry.request.postData
+            let requestBody = try post?.requestBytes(headers: tx.requestHeaders)
+            tx.requestBody = requestBody ?? Data()
+            if let mime = post?.mimeType, !tx.requestHeaders.contains("Content-Type") {
+                tx.requestHeaders.append("Content-Type", mime)
+            }
+            let content = entry.response.content
+            let wireBody = content?._proxyMirrorWireBody
+            if let wireBody {
+                guard let bytes = Data(base64Encoded: wireBody) else { throw SessionError.invalidHAR }
+                tx.responseBody = bytes
+            } else {
+                tx.responseBody = try content?.bytes() ?? Data()
+                // Previous ProxyMirror HARs put encoded wire bytes directly in content.text.
+                tx.responseBodyIsDecoded = !SSEBodyStream.encodings(tx.responseHeaders).isEmpty
+                    && (content?._proxyMirrorDecoded == true || har.log.creator?.name != "ProxyMirror")
+            }
+            // Decoded entity bytes cannot be a lower bound for a known compressed transfer size.
+            let knownEncodedSize = tx.responseBodyIsDecoded && entry.response.bodySize.map { $0 >= 0 } == true
             let metrics: ImportedTrafficMetrics
             do {
                 metrics = try .har(requestBytes: entry.request.bodySize, responseBytes: entry.response.bodySize,
-                                   capturedRequest: tx.requestBody.count, capturedResponse: tx.responseBody.count,
+                                   capturedRequest: tx.requestBody.count, capturedResponse: knownEncodedSize ? 0 : tx.responseBody.count,
                                    milliseconds: entry.time)
             } catch { throw SessionError.invalidHAR }
             tx.requestBytes = metrics.requestBytes
             tx.responseBytes = metrics.responseBytes
-            tx.requestBodyComplete = true
+            let requestAvailable = post == nil || requestBody != nil
+            tx.requestBodyComplete = entry.request._proxyMirrorBodyComplete != false && requestAvailable
             let error = entry.response._error.flatMap { $0.isEmpty ? nil : $0 }
-            tx.responseBodyComplete = error == nil
-            tx.requestTruncated = entry.request._truncated == true || tx.requestBody.count < tx.requestBytes
-            tx.responseTruncated = entry.response._truncated == true || tx.responseBody.count < tx.responseBytes
+            tx.responseBodyComplete = entry.response._proxyMirrorBodyComplete ?? (error == nil)
+            let reconstructedForm = post?.params != nil && post?.text == nil && requestBody != nil
+            tx.requestTruncated = entry.request._truncated == true || !requestAvailable
+                || (!reconstructedForm && tx.requestBody.count < tx.requestBytes)
+            let expectedEntitySize = tx.responseBodyIsDecoded ? content?.size : tx.responseBytes
+            tx.responseTruncated = entry.response._truncated == true
+                || expectedEntitySize.map { tx.responseBody.count < $0 } == true
+                || (tx.responseBodyIsDecoded && content?.text == nil && tx.responseBytes > 0)
             tx.statusCode = entry.response.status
             tx.statusReason = entry.response.statusText ?? ""
             tx.errorText = error
@@ -354,15 +383,23 @@ struct SessionFile: Codable, Sendable {
             tx.contentType = entry.response.content?.mimeType ?? tx.responseHeaders.value(of: "Content-Type") ?? ""
             tx.duration = metrics.durationSeconds
             tx.comment = entry.comment ?? ""
-            if let snapshot = entry.response._proxyMirrorSSE { tx.applySSESnapshot(snapshot) }
-            else if tx.isSSE { tx.restoreSSEFromBody() }
+            if let snapshot = entry.response._proxyMirrorSSE,
+               !snapshot.events.isEmpty || snapshot.truncated || snapshot.issue != nil || snapshot.deferred {
+                tx.applySSESnapshot(snapshot)
+            } else if tx.isSSE {
+                tx.restoreSSEFromBody()
+            }
             return tx
         }
     }
 }
 
 private struct HARFile: Decodable {
-    struct Log: Decodable { let entries: [Entry] }
+    struct Log: Decodable {
+        struct Creator: Decodable { let name: String? }
+        let creator: Creator?
+        let entries: [Entry]
+    }
     struct Entry: Decodable {
         let startedDateTime: String?
         let time: Double?
@@ -380,6 +417,7 @@ private struct HARFile: Decodable {
         let bodySize: Int?
         let postData: Content?
         let _truncated: Bool?
+        let _proxyMirrorBodyComplete: Bool?
         let _trailers: HTTPHeaders?
     }
     struct Response: Decodable {
@@ -393,6 +431,7 @@ private struct HARFile: Decodable {
         let _proxyMirrorFailure: CapturedFailure?
         let _proxyMirrorSSE: SSEInspectionSnapshot?
         let _truncated: Bool?
+        let _proxyMirrorBodyComplete: Bool?
         let _trailers: HTTPHeaders?
     }
     struct Content: Decodable {
@@ -400,6 +439,36 @@ private struct HARFile: Decodable {
         let text: String?
         let encoding: String?
         let _encoding: String?
+        let _proxyMirrorWireBody: String?
+        let _proxyMirrorDecoded: Bool?
+        let size: Int?
+        let params: [Parameter]?
+
+        struct Parameter: Decodable {
+            let name: String
+            let value: String?
+            let fileName: String?
+        }
+
+        func requestBytes(headers: HTTPHeaders) throws -> Data? {
+            if text != nil { return try bytes() }
+            guard let params, SSEBodyStream.encodings(headers).isEmpty,
+                  mimeType?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased()
+                    == "application/x-www-form-urlencoded",
+                  params.allSatisfy({ $0.fileName == nil && $0.value != nil }) else { return nil }
+            func encode(_ text: String) -> String {
+                var output = ""
+                for byte in text.utf8 {
+                    switch byte {
+                    case 48...57, 65...90, 97...122, 42, 45, 46, 95: output.append(Character(UnicodeScalar(byte)))
+                    case 32: output.append("+")
+                    default: output += String(format: "%%%02X", byte)
+                    }
+                }
+                return output
+            }
+            return Data(params.map { encode($0.name) + "=" + encode($0.value ?? "") }.joined(separator: "&").utf8)
+        }
 
         func bytes() throws -> Data {
             guard let text else { return Data() }

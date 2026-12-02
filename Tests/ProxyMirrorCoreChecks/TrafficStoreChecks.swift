@@ -16,6 +16,13 @@ func checkTrafficStore(_ test: CoreAssertions) throws {
     good.clientName = "Fixture Browser"
     good.statusCode = 200
     good.state = .completed
+    good.contentType = "application/json"
+    good.requestHeaders = HTTPHeaders([("Content-Type", "multipart/form-data; boundary=fixture")])
+    test.expect(good.matches(chip: .form), "JSON responses do not hide multipart requests from the form chip")
+    good.requestHeaders = HTTPHeaders([("Content-Type", "application/x-www-form-urlencoded")])
+    test.expect(good.matches(chip: .form), "The form chip matches a URL-encoded request")
+    good.requestHeaders = HTTPHeaders()
+    test.expect(!good.matches(chip: .form), "Non-form requests with JSON responses stay outside the form chip")
     let pending = Transaction()
     pending.host = "api.example.test"
     store.add(good)
@@ -99,6 +106,17 @@ func checkTrafficStore(_ test: CoreAssertions) throws {
         }
     }
     store.clear()
+    savedView.filterMode = .saved
+    savedView.filter.searchText = "absent"
+    savedView.resetFilters()
+    test.expect(savedView.filterMode == .saved && savedView.visible.count == 1, "Clearing search preserves Saved requests")
+    let savedFolder = try savedView.createSavedRequestFolder(name: "Archive checks")
+    try savedView.copyRequests([savedRecord], toSavedFolder: savedFolder)
+    savedView.filterMode = .savedFolder(savedFolder)
+    savedView.filter.searchText = "absent"
+    savedView.resetFilters()
+    test.expect(savedView.filterMode == .savedFolder(savedFolder) && savedView.visible.count == 1,
+                "Clearing search preserves the selected Saved folder")
     savedView.filterMode = .saved
     let savedRevision = savedView.displayedRows(sortedBy: .status, ascending: true).revision
     let baseline = store.displayedRows(sortedBy: .status, ascending: true).revision

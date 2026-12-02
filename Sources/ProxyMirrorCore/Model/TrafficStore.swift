@@ -94,6 +94,14 @@ final class TrafficStore: ObservableObject {
     private final class PendingFilter { weak var transaction: Transaction?; init(_ tx: Transaction) { transaction = tx } }
     private var pendingFilters: [ObjectIdentifier: PendingFilter] = [:]
     var filteringCapturedValues: Bool {
+        guard !pendingFilters.isEmpty else { return false }
+        // Saved folders are ordered arrays. Index once per pass while filtering
+        // a large folder instead of searching the same array for every row.
+        if case .savedFolder(let folder) = filterMode {
+            let members = Set(data.savedRequests(in: folder).map(ObjectIdentifier.init))
+            pendingFilters = pendingFilters.filter { members.contains($0.key) && $0.value.transaction != nil }
+            return !pendingFilters.isEmpty
+        }
         pendingFilters = pendingFilters.filter { _, pending in
             guard let tx = pending.transaction else { return false }
             return transactionInSource(tx.id) === tx
@@ -124,6 +132,14 @@ final class TrafficStore: ObservableObject {
     private var pendingBodies: Set<UUID> = []
     var transactions: [Transaction] { data.transactions }
     var hasLiveTransactions: Bool { !data.live.isEmpty }
+    var hasSourceTransactions: Bool {
+        switch filterMode {
+        case .saved: return !saved.isEmpty
+        case .savedFolder(let id): return !data.savedRequests(in: id).isEmpty
+        case .archive: return !archive.isEmpty
+        default: return hasLiveTransactions
+        }
+    }
     var transferredBytes: (request: Int64, response: Int64) { data.transferredBytes }
     /// Monotonic network counters for rates. Retention and deletion never subtract traffic.
     var cumulativeTransferredBytes: (request: Int64, response: Int64) { data.cumulativeTransferredBytes }
@@ -547,6 +563,7 @@ final class TrafficStore: ObservableObject {
     }
 
     private func clearJSONSortingForPressure() {
+        if sortingBodyValues { sortedRows = nil }
         cancelJSONSorting()
         jsonSortRetryAfter = ProcessInfo.processInfo.systemUptime + 2
         let generation = UUID()
@@ -554,12 +571,12 @@ final class TrafficStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
             guard let self, self.jsonSortPressureGeneration == generation else { return }
             self.jsonSortRetryAfter = 0
+            if self.pendingJSONRows > 0 { self.sortedRows = nil }
             self.changePublisher.send()
         }
     }
 
     private func isVisible(_ tx: Transaction) -> Bool {
-        pendingFilters[ObjectIdentifier(tx)] = nil
         if hideAppleTraffic, Self.isSimulatorAppleBackgroundTraffic(tx) { return false }
         guard !tx.hideFromList,
               extraChips.isEmpty ? tx.matches(chip: activeChip) : extraChips.contains(where: { tx.matches(chip: $0) })
@@ -582,6 +599,8 @@ final class TrafficStore: ObservableObject {
         case .matched: return true
         case .notMatched: return false
         case .pending:
+            // Keep the row pending until the visible list is rebuilt. History
+            // and selection lookups can revisit it before that publication.
             pendingFilters[ObjectIdentifier(tx)] = PendingFilter(tx)
             return true
         }
@@ -610,7 +629,7 @@ final class TrafficStore: ObservableObject {
 
     func resetFilters() {
         filter = TrafficFilter()
-        filterMode = .all
+        if !filterMode.isSavedRequests && filterMode != .archive { filterMode = .all }
         toggleChip(.all, additive: false)
     }
 
@@ -725,6 +744,13 @@ final class TrafficStore: ObservableObject {
 
     var selectedTransactions: [Transaction] {
         source.filter { selectedIDs.contains($0.id) }
+    }
+
+    /// Export the entire requested scope only after its asynchronous filters settle.
+    var filteredExportTargets: [Transaction] {
+        let rows = visible
+        guard !filteringCapturedValues else { return [] }
+        return selectedIDs.isEmpty ? rows : rows.filter { selectedIDs.contains($0.id) }
     }
 
     func transaction(id: UUID) -> Transaction? {
@@ -950,7 +976,7 @@ private final class TrafficData {
 
         init(_ tx: Transaction) {
             request = Int64(max(tx.requestBytes, tx.requestBody.count))
-            response = Int64(max(tx.responseBytes, tx.responseBody.count))
+            response = Int64(tx.responseTransferBytes)
             host = tx.host
             client = tx.clientName
             bundle = tx.clientBundle

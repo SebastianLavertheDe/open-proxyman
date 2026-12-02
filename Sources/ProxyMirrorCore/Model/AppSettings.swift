@@ -245,6 +245,11 @@ final class AppSettings: ObservableObject {
         get { d.object(forKey: Keys.showUpdateNotifications) as? Bool ?? true }
         set { d.set(newValue, forKey: Keys.showUpdateNotifications); notifyChange() }
     }
+    /// Preserve Sparkle's saved choice, or carry an explicit choice over from a manual-update build.
+    func signedUpdateChecksAtLaunch(updaterValue: Bool) -> Bool {
+        if d.object(forKey: "SUEnableAutomaticChecks") != nil { return updaterValue }
+        return d.object(forKey: Keys.showUpdateNotifications) as? Bool ?? updaterValue
+    }
     var applicationLanguage: String {
         get { Self.choice(d.string(forKey: Keys.applicationLanguage), in: ["system"] + AppLanguage.allCases.map(\.rawValue), fallback: "system") }
         set { d.set(Self.choice(newValue, in: ["system"] + AppLanguage.allCases.map(\.rawValue), fallback: "system"), forKey: Keys.applicationLanguage); notifyChange() }

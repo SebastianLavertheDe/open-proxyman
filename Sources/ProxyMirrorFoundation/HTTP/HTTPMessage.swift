@@ -60,6 +60,15 @@ public struct HTTPHeaders: Sendable, Codable {
         append(name, value)
     }
 
+    package mutating func disableRequestCaching(method: String) {
+        if method == "GET" || method == "HEAD" {
+            remove(name: "If-None-Match")
+            remove(name: "If-Modified-Since")
+        }
+        set(name: "Cache-Control", value: "no-cache, no-store")
+        set(name: "Pragma", value: "no-cache")
+    }
+
     public var rawBytes: Data {
         var out = Data()
         for p in pairs {

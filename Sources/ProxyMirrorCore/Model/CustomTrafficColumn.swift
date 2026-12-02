@@ -60,15 +60,16 @@ struct CustomJSONSnapshot: Sendable {
         await JSONFieldCache.shared.scalarValues(for: key, paths: paths) { [self] in decodedBody() }
     }
 
-    func decodedBody(limit: Int = JSONFieldCache.maximumInputBytes) -> Data? {
+    func decodedBody(limit: Int = JSONFieldCache.maximumInputBytes, prefix: Bool = false) -> Data? {
         guard !Task.isCancelled else { return nil }
         let encodings = key.encodings.flatMap { $0.split(separator: ",") }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty && $0 != "identity" }
-        if encodings.isEmpty { return body.count <= limit ? body : nil }
+        if encodings.isEmpty { return prefix ? body.prefix(limit) : (body.count <= limit ? body : nil) }
         guard key.complete, !key.truncated else { return nil }
+        if body.isEmpty { return Data() }
         if case .success(let decoded) = ContentCoding.decodeIfCompressed(body, encodings: encodings,
-            maxOutputBytes: limit) { return decoded.0 }
+            maxOutputBytes: limit, allowTruncatedOutput: prefix) { return decoded.0 }
         return nil
     }
 }
@@ -118,14 +119,20 @@ final class CustomColumnValues: ObservableObject {
     private var costs: [JSONFieldCache.Key: Int] = [:]
     private var bytes = 0
     private final class Request {
+        enum Kind { case json, graphql, bodyFilter }
         let key: JSONFieldCache.Key
         weak var transaction: Transaction?
-        let graphql: Bool
+        let kind: Kind
+        weak var filter: PresentedBodyCondition?
         var paths: Set<String>
         var task: Task<Void, Never>?
-        init(key: JSONFieldCache.Key, transaction: Transaction, graphql: Bool, paths: Set<String>) {
-            self.key = key; self.transaction = transaction; self.graphql = graphql; self.paths = paths
+        init(key: JSONFieldCache.Key, transaction: Transaction, kind: Kind, paths: Set<String>, filter: PresentedBodyCondition?) {
+            self.key = key; self.transaction = transaction; self.kind = kind; self.paths = paths; self.filter = filter
         }
+    }
+    private enum WorkerResult: Sendable {
+        case values([String: String])
+        case matched(Bool)
     }
     private var jobs: [JSONFieldCache.Key: Request] = [:]
     private var queue: [Request?] = []
@@ -157,7 +164,7 @@ final class CustomColumnValues: ObservableObject {
         identities.setObject(identity, forKey: tx)
         return .init(owner: identity.id,
             revision: request ? tx.requestBodyRevision : tx.responseBodyRevision,
-            request: request, encodings: (request ? tx.requestHeaders : tx.responseHeaders).values(of: "Content-Encoding"),
+            request: request, encodings: (request ? tx.requestHeaders : tx.responseBodyHeaders).values(of: "Content-Encoding"),
             complete: request ? tx.requestBodyComplete : tx.responseBodyComplete,
             truncated: request ? tx.requestTruncated : tx.responseTruncated, context: context)
     }
@@ -183,7 +190,7 @@ final class CustomColumnValues: ObservableObject {
     func graphqlState(for tx: Transaction) -> GraphQLState {
         let key = graphqlKey(for: tx)
         if let value = cached[key]?["$graphql.name"] { return .ready(value) }
-        enqueue(key: key, transaction: tx, graphql: true, paths: [])
+        enqueue(key: key, transaction: tx, kind: .graphql)
         return .pending
     }
 
@@ -198,17 +205,45 @@ final class CustomColumnValues: ObservableObject {
         if let ready = cached[key]?[path] { return ready }
         let paths = Set(columns.filter { $0.readsJSON && ($0.source == .requestJSON) == request }
             .map(\.key).filter { $0.utf8.count <= 8192 } + [path])
-        enqueue(key: key, transaction: tx, graphql: false, paths: paths)
+        enqueue(key: key, transaction: tx, kind: .json, paths: paths)
         return ""
     }
 
-    private func enqueue(key: JSONFieldCache.Key, transaction: Transaction, graphql: Bool, paths: Set<String>) {
+    func enqueueBodyFilter(_ filter: PresentedBodyCondition, for transaction: Transaction, key: JSONFieldCache.Key) {
+        enqueue(key: key, transaction: transaction, kind: .bodyFilter, filter: filter)
+    }
+
+    private func enqueue(key: JSONFieldCache.Key, transaction: Transaction, kind: Request.Kind,
+                         paths: Set<String> = [], filter: PresentedBodyCondition? = nil) {
         if let existing = jobs[key] { existing.paths.formUnion(paths); return }
         // Queue entries hold weak transactions, never captured bodies. A full
         // queue is retried on the next bounded publication/refilter batch.
         guard jobs.count < maximumQueued else { return }
-        let request = Request(key: key, transaction: transaction, graphql: graphql, paths: paths)
+        let request = Request(key: key, transaction: transaction, kind: kind, paths: paths, filter: filter)
         jobs[key] = request; queue.append(request); drain()
+    }
+
+    private func currentKey(for request: Request, transaction: Transaction) -> JSONFieldCache.Key {
+        request.kind == .graphql ? graphqlKey(for: transaction)
+            : key(for: transaction, request: request.key.request, context: request.key.context)
+    }
+
+    /// Capture buffers only after one of the bounded worker slots is available.
+    private func startWorker(for request: Request, transaction: Transaction) -> Task<WorkerResult, Never>? {
+        let key = request.key
+        switch request.kind {
+        case .graphql:
+            let input = graphqlSnapshot(for: transaction)
+            return Task.detached(priority: .utility) { .values(["$graphql.name": await input.value()]) }
+        case .json:
+            let input = snapshot(for: transaction, request: key.request)
+            let paths = Array(request.paths)
+            return Task.detached(priority: .utility) { .values(await input.values(paths: paths)) }
+        case .bodyFilter:
+            guard let match = request.filter?.match else { return nil }
+            let input = snapshot(for: transaction, request: key.request, context: key.context)
+            return Task.detached(priority: .utility) { .matched(match(input)) }
+        }
     }
 
     private func drain() {
@@ -218,23 +253,15 @@ final class CustomColumnValues: ObservableObject {
                 if let request, jobs[request.key] === request { jobs[request.key] = nil }; continue
             }
             let key = request.key
-            let current = request.graphql ? graphqlKey(for: transaction) : self.key(for: transaction, request: key.request)
-            guard current == key, jobs[key] === request else { if jobs[key] === request { jobs[key] = nil }; continue }
-            let epoch = generation
-            let paths = Array(request.paths)
-            // Read the body only when one of the four workers can start.
-            let snapshot: BackgroundColumnSnapshot = request.graphql
-                ? .graphql(graphqlSnapshot(for: transaction))
-                : .json(snapshot(for: transaction, request: key.request), path: "")
-            let worker = Task.detached(priority: .utility) { () -> [String: String] in
-                switch snapshot {
-                case .graphql(let value): return ["$graphql.name": await value.value()]
-                case .json(let value, _): return await value.values(paths: paths)
-                }
+            guard jobs[key] === request, currentKey(for: request, transaction: transaction) == key,
+                  let worker = startWorker(for: request, transaction: transaction) else {
+                if jobs[key] === request { jobs[key] = nil }
+                continue
             }
+            let epoch = generation
             activeWorkers += 1
             request.task = Task { [weak self, weak transaction] in
-                let values = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+                let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
                 guard let self else { return }
                 self.activeWorkers -= 1
                 request.task = nil
@@ -242,12 +269,16 @@ final class CustomColumnValues: ObservableObject {
                 guard self.jobs[key] === request else { return }
                 self.jobs[key] = nil
                 guard !Task.isCancelled, self.generation == epoch, let transaction else { return }
-                let current = request.graphql ? self.graphqlKey(for: transaction) : self.key(for: transaction, request: key.request)
-                guard current == key else { return }
-                self.store(values, for: key)
-                if request.graphql, let name = values["$graphql.name"] {
-                    NotificationCenter.default.post(name: .pmGraphQLValueReady,
-                        object: GraphQLReady(transaction, key: key, value: name))
+                guard self.currentKey(for: request, transaction: transaction) == key else { return }
+                switch result {
+                case .matched(let matched):
+                    request.filter?.publish(matched, for: transaction, key: key)
+                case .values(let values):
+                    self.store(values, for: key)
+                    if request.kind == .graphql, let name = values["$graphql.name"] {
+                        NotificationCenter.default.post(name: .pmGraphQLValueReady,
+                            object: GraphQLReady(transaction, key: key, value: name))
+                    }
                 }
             }
         }

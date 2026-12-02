@@ -4,7 +4,7 @@ import NIOCore
 import NIOHTTP1
 import NIOHTTP2
 
-func configureHTTP2Proxy(_ channel: Channel, engine: ProxyEngine, host: String, port: Int,
+func configureHTTP2Proxy(_ channel: Channel, engine: ProxyEngine, host: String, dialHost: String? = nil, port: Int,
                          clientApplication: ProcessAppInfo?,
                          transparentFlow: TransparentProxyFlow? = nil) -> EventLoopFuture<Void> {
     let pool = HTTP2UpstreamPool(downstream: channel, listenerPort: engine.port, listenerAddresses: engine.listenerAddresses)
@@ -15,7 +15,7 @@ func configureHTTP2Proxy(_ channel: Channel, engine: ProxyEngine, host: String, 
             stream.eventLoop.makeCompletedFuture {
                 try stream.pipeline.syncOperations.addHandlers([
                     HTTP2HeaderValidation(),
-                    HTTP2ProxyStreamRouter(engine: engine, pool: pool, host: host, port: port, client: client,
+                    HTTP2ProxyStreamRouter(engine: engine, pool: pool, host: host, dialHost: dialHost, port: port, client: client,
                         application: clientApplication, transparent: transparentFlow),
                 ])
             }
@@ -29,11 +29,13 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
     private let engine: ProxyEngine
     private let pool: HTTP2UpstreamPool
     private let authorityHost: String
+    private let tunnelDialHost: String?
     private let authorityPort: Int
     private let client: SocketAddress?
     private let clientApplication: ProcessAppInfo?
     private let transparentFlow: TransparentProxyFlow?
     private let requestRules: () -> RulesSnapshot
+    private let responseIdleTimeout: TimeAmount
     private var downstream: Channel?
     private var upstream: HTTP2UpstreamPool.Exchange?
     private var transaction: Transaction?
@@ -46,14 +48,19 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
     private var bodyCapture: TransactionCapture?
     private var mapLocalSender: MapLocalSender?
     private var requestEnded = false
+    private var upstreamRequestEndWritten = false
+    private var pendingUploadWrites = 0
     private var responseStarted = false
     private var responseEnded = false
+    private var responseEndPending = false
+    private var bodyHasIdleDeadline = false
     private var upstreamResponseEnded = false
     private var waitingForUpstream = false
     private var queuedRequest: [HTTPClientRequestPart] = []
     private var queuedBytes = 0
     private var simulatedDelay: Scheduled<Void>?
     private var responseWait: Scheduled<Void>?
+    private var responseDeadline = NIODeadline.now()
     private var version = "HTTP/2"
     private var requestMethod: NIOHTTP1.HTTPMethod?
     private var removeResponseCacheHeaders = false
@@ -97,16 +104,19 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
         var label: String? { rule.map { $0.rule.name.isEmpty ? $0.rule.summary : $0.rule.name } }
     }
 
-    init(engine: ProxyEngine, pool: HTTP2UpstreamPool, authorityHost: String, authorityPort: Int, client: SocketAddress?,
+    init(engine: ProxyEngine, pool: HTTP2UpstreamPool, authorityHost: String, dialHost: String? = nil, authorityPort: Int, client: SocketAddress?,
          clientApplication: ProcessAppInfo?, transparentFlow: TransparentProxyFlow? = nil,
+         responseIdleTimeout: TimeAmount = .seconds(30),
          requestRules: @escaping () -> RulesSnapshot = { RulesStore.shared.snapshot() }) {
         self.engine = engine
         self.pool = pool
+        self.tunnelDialHost = dialHost ?? transparentFlow?.dialHost
         self.authorityHost = authorityHost
         self.authorityPort = authorityPort
         self.client = client
         self.clientApplication = clientApplication
         self.transparentFlow = transparentFlow
+        self.responseIdleTimeout = responseIdleTimeout
         self.requestRules = requestRules
     }
 
@@ -116,6 +126,7 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let part = unwrapInboundIn(data)
+        if transaction == nil && responseStarted { return }
         switch part {
         case .head(let head):
             guard transaction == nil else { fail(ProxyHTTP2Error.invalidMessage); return }
@@ -304,7 +315,7 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
                 self?.resumeResponseReads()
             }, onFailure: { [weak self] error in self?.fail(error) })
         }
-        let dialHost = route.resolvedAddress ?? (route.mappedRemote ? route.request.host : transparentFlow?.dialHost ?? route.request.host)
+        let dialHost = route.resolvedAddress ?? (route.mappedRemote ? route.request.host : tunnelDialHost ?? route.request.host)
         let origin = HTTPOrigin(host: route.request.host, dialHost: dialHost, port: route.request.port, tls: route.request.scheme == "https")
         publish(tx)
 
@@ -646,11 +657,26 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
             data = .end(hadLength ? nil : trailers)
         default: data = part
         }
-        exchange.channel.writeAndFlush(data).whenFailure { [weak self] error in
-            guard let self, !self.responseEnded, !self.upstreamResponseEnded else { return }
-            self.fail(error)
+        let isEnd: Bool
+        if case .end = part { isEnd = true } else { isEnd = false }
+        pendingUploadWrites += 1
+        exchange.channel.writeAndFlush(data).whenComplete { [weak self] result in
+            guard let self else { return }
+            self.pendingUploadWrites -= 1
+            guard !self.responseEnded, !self.upstreamResponseEnded else { return }
+            switch result {
+            case .failure(let error):
+                self.fail(error)
+            case .success:
+                if isEnd {
+                    // HTTP/2 flow control can hold END_STREAM behind a queued DATA frame.
+                    self.upstreamRequestEndWritten = true
+                    if !self.responseStarted || self.bodyHasIdleDeadline { self.armResponseWait() }
+                } else if self.bodyHasIdleDeadline {
+                    self.armResponseWait()
+                }
+            }
         }
-        if case .end = part { armResponseWait() }
     }
 
     fileprivate func receiveResponse(_ part: HTTPClientResponsePart) {
@@ -691,6 +717,9 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
                 forwarded.headers = NIOHTTP1.HTTPHeaders(responseFields.pairs.map { ($0.name.lowercased(), $0.value) })
                 let fields = Self.capturedHeaders(forwarded.headers)
                 bodyCapture?.setResponseHeadersForSSE(fields)
+                let type = fields.value(of: "content-type")?.lowercased() ?? ""
+                bodyHasIdleDeadline = !SSEStreamState.matches(type) && !type.hasPrefix("application/grpc")
+                if bodyHasIdleDeadline { armResponseWait() }
                 let receivedAt = Date()
                 if capture {
                     let upstreamVersion = version
@@ -720,10 +749,11 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
                     downstream.writeAndFlush(part).whenFailure { [weak self] error in self?.fail(error) }
                 }
             } else {
-                downstream.writeAndFlush(wrapOutboundOut(part), promise: nil)
+                downstream.writeAndFlush(part).whenFailure { [weak self] error in self?.fail(error) }
             }
         case .body(let bytes):
             guard responseStarted else { fail(ProxyHTTP2Error.invalidMessage); return }
+            if bodyHasIdleDeadline { armResponseWait() }
             if capture { bodyCapture?.append(bytes.readableBytesView, direction: .downstream) }
             if let downloadPacer {
                 downloadPacer.write(bytes, kilobitsPerSecond: simulation.bandwidth.downloadKbps,
@@ -731,12 +761,14 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
                     downstream.writeAndFlush(HTTPServerResponsePart.body(.byteBuffer($0)))
                 }
             } else {
-                downstream.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(bytes))), promise: nil)
+                downstream.writeAndFlush(HTTPServerResponsePart.body(.byteBuffer(bytes))).whenFailure { [weak self] error in self?.fail(error) }
             }
         case .end(let trailers):
             guard responseStarted else { return } // HTTP/1.1 can delimit a 1xx with its own .end.
             let safe = trailers.map(Self.endToEndHeaders)
             upstreamResponseEnded = true
+            responseWait?.cancel()
+            responseWait = nil
             // A final response may precede the client's END_STREAM (401/413,
             // for example). We no longer forward that upload, so its upstream
             // half must be cancelled explicitly. For HTTP/2 this closes only
@@ -753,30 +785,63 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
         }
     }
 
-    private func finishResponse(_ trailers: NIOHTTP1.HTTPHeaders?) {
-        guard let downstream, let tx = transaction, !responseEnded else { return }
+    private func finishResponse(_ trailers: NIOHTTP1.HTTPHeaders?, error: CapturedFailure? = nil) {
+        guard let downstream, !responseEnded, !responseEndPending else { return }
+        responseEndPending = true
         let recorded = Self.capturedHeaders(trailers ?? .init())
-        bodyCapture?.finishSSE()
-        responseEnded = true
-        if capture {
-            onMain {
-                tx.responseTrailers = recorded
-                tx.responseBodyComplete = true
-                tx.duration = Date().timeIntervalSince(tx.startedAt)
-                tx.state = .completed
-                self.engine.sink?.transactionUpdated(tx)
+        downstream.writeAndFlush(HTTPServerResponsePart.end(trailers)).whenComplete { result in
+            self.responseEndPending = false
+            guard !self.responseEnded else { return }
+            switch result {
+            case .failure(let cause):
+                self.markAborted(NetworkFailure.capture(cause))
+                downstream.close(promise: nil)
+            case .success:
+                self.responseEnded = true
+                self.bodyCapture?.finishSSE()
+                if self.capture, let tx = self.transaction {
+                    let elapsed = Date().timeIntervalSince(tx.startedAt)
+                    self.commitMetadata(tx) { tx in
+                        tx.responseTrailers = recorded
+                        tx.responseBodyComplete = true
+                        tx.duration = elapsed
+                        tx.setFailure(error)
+                        tx.state = error == nil ? .completed : .failed
+                        self.engine.sink?.transactionUpdated(tx)
+                    }
+                }
             }
         }
-        downstream.writeAndFlush(wrapOutboundOut(.end(trailers)), promise: nil)
-        if upstream?.protocolName == "HTTP/1.1" { upstream?.channel.close(promise: nil) }
         setReading(downstream, true)
     }
 
     private func armResponseWait() {
-        guard let downstream, responseWait == nil, !responseStarted, !responseEnded,
-              gate?.phase != .response else { return }
-        responseWait = downstream.eventLoop.scheduleTask(in: .seconds(30)) { [weak self] in
-            self?.fail(ProxyHTTP2Error.responseTimeout, status: 504)
+        guard !upstreamResponseEnded, !responseEnded, gate?.phase != .response else { return }
+        if bodyHasIdleDeadline, downstream?.isWritable != true || downloadPacer?.isBackpressured == true ||
+            (requestEnded && !upstreamRequestEndWritten) {
+            responseWait?.cancel()
+            responseWait = nil
+            return
+        }
+        responseDeadline = .now() + responseIdleTimeout
+        if responseWait == nil { scheduleResponseDeadline() }
+    }
+
+    private func scheduleResponseDeadline() {
+        guard let downstream else { return }
+        responseWait = downstream.eventLoop.scheduleTask(deadline: responseDeadline) { [weak self] in
+            guard let self else { return }
+            self.responseWait = nil
+            if self.responseDeadline > .now() {
+                self.scheduleResponseDeadline()
+            } else if !downstream.isWritable || self.downloadPacer?.isBackpressured == true ||
+                        self.uploadPacer?.hasPendingWrites == true ||
+                        (!self.upstreamRequestEndWritten && (self.requestEnded || self.pendingUploadWrites > 0 ||
+                                                             self.upstream?.channel.isWritable == false)) {
+                self.armResponseWait()
+            } else {
+                self.fail(ProxyHTTP2Error.responseTimeout, status: 504)
+            }
         }
     }
 
@@ -807,6 +872,7 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
         queuedRequest.removeAll()
         queuedBytes = 0
         responseStarted = true
+        upstreamResponseEnded = true
         if let tx = transaction {
             let recorded = Self.capturedHeaders(fields)
             commitMetadata(tx) { tx in
@@ -817,7 +883,8 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
             }
             publish(tx)
         }
-        downstream.write(wrapOutboundOut(.head(head)), promise: nil)
+        downstream.write(HTTPServerResponsePart.head(head)).whenFailure { [weak self] error in self?.fail(error) }
+        guard !responseEnded else { return }
         if let file {
             downstream.flush()
             if capture, let tx = transaction {
@@ -848,26 +915,9 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
         }
         if sendBody && body.readableBytes > 0 {
             bodyCapture?.append(body.readableBytesView, direction: .downstream)
-            downstream.write(wrapOutboundOut(.body(.byteBuffer(body))), promise: nil)
+            downstream.write(HTTPServerResponsePart.body(.byteBuffer(body))).whenFailure { [weak self] error in self?.fail(error) }
         }
-        bodyCapture?.finishSSE()
-        responseEnded = true
-        downstream.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
-        setReading(downstream, true)
-        if capture, let tx = transaction {
-            let recorded = Self.capturedHeaders(fields)
-            onMain {
-                tx.statusCode = status
-                tx.statusReason = ""
-                tx.responseHeaders = recorded
-                tx.contentType = type
-                tx.responseBodyComplete = true
-                tx.setFailure(error)
-                tx.state = error == nil ? .completed : .failed
-                tx.duration = Date().timeIntervalSince(tx.startedAt)
-                self.engine.sink?.transactionUpdated(tx)
-            }
-        }
+        finishResponse(nil, error: error)
     }
 
     fileprivate func fail(_ error: Error, status: Int = 502) {
@@ -909,9 +959,13 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
     }
 
     func channelInactive(context: ChannelHandlerContext) {
-        markAborted(NetworkFailure.capture(NetworkFailure(.networkH2Cancelled)))
-        bodyCapture?.finishSSE(complete: false)
-        bodyCapture = nil
+        // A clean HTTP/2 close may arrive before the parent transport completes its final write.
+        // RST_STREAM reaches errorCaught; pending writes also carry their own failure.
+        if !responseEndPending {
+            markAborted(NetworkFailure.capture(NetworkFailure(.networkH2Cancelled)))
+            bodyCapture?.finishSSE(complete: false)
+            bodyCapture = nil
+        }
         simulatedDelay?.cancel()
         responseWait?.cancel()
         queuedRequest.removeAll()
@@ -943,7 +997,16 @@ final class HTTP2ProxyStream: ChannelInboundHandler {
     private func resumeResponseReads() {
         if let channel = upstream?.channel, let downstream {
             let heldResponse = gate?.phase == .response && gate?.submitted == true
-            setReading(channel, !heldResponse && downstream.isWritable && downloadPacer?.isBackpressured != true)
+            let enabled = !heldResponse && downstream.isWritable && downloadPacer?.isBackpressured != true
+            setReading(channel, enabled)
+            if bodyHasIdleDeadline, !upstreamResponseEnded {
+                if !enabled {
+                    responseWait?.cancel()
+                    responseWait = nil
+                } else if responseWait == nil {
+                    armResponseWait()
+                }
+            }
         }
     }
 

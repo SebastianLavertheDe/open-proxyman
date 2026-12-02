@@ -19,10 +19,18 @@ struct WorkbenchChecks {
             let data = try AutomationWorkbench.execute(input, app: app, defaults: app.defaults)
             return (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         }
-        let raw = "POST https://example.test/send?token=query-secret HTTP/1.1\nContent-Type: application/json\nAuthorization: Bearer header-secret\n\n{\"password\":\"body-secret\",\"name\":\"visible\"}"
+        let raw = "POST https://example.test/send?token=query-secret HTTP/1.1\nContent-Type: application/json\nAuthorization: Bearer header-secret\nCookie: theme=first-cookie; sid=second-cookie\nAccess-Token: alias-secret\n\n{\"password\":\"body-secret\",\"name\":\"visible\"}"
         let created = try run("create", ["name": "fixture", "rawRequest": raw])
         let draftID = created["id"] as! String
         expect((try run("get", ["id": draftID]))["rawRequest"] as? String == raw, "Draft round trip")
+        let address = "https://example.test/path"
+        let emptyGET = ComposeService.formRequest(method: "GET", url: address, headers: "", body: nil)
+        expect(emptyGET != nil && emptyGET?.body == nil, "Headerless GET has no body")
+        for headers in ["", "X-Visible: yes\r\n"] {
+            let body = Data("\nfirst line\nsecond line".utf8)
+            let request = ComposeService.formRequest(method: "POST", url: address, headers: headers, body: body)
+            expect(request?.body == body, "Form headers and separators never add or remove body bytes")
+        }
         let persisted = app.defaults.data(forKey: "automation.composeDrafts.v1")!
         rejects("Invalid update must fail") { _ = try run("update", ["id": draftID, "rawRequest": "invalid"]) }
         expect(app.defaults.data(forKey: "automation.composeDrafts.v1") == persisted, "Invalid mutation preserves archive")
@@ -110,7 +118,13 @@ struct WorkbenchChecks {
         expect(!decoded.contains("ws-secret") && decoded.contains("<redacted>"), "MCP redacts frame contents through the actual privacy envelope")
         let privateDraft = try mcp("compose", ["action": "get", "id": draftID])
         let draftText = (privateDraft["structuredContent"] as! [String: Any])["rawRequest"] as! String
-        expect(!["query-secret", "header-secret", "body-secret"].contains(where: draftText.contains), "MCP draft reads do not leak credentials")
+        expect(!["query-secret", "header-secret", "body-secret", "first-cookie", "second-cookie", "alias-secret"].contains(where: draftText.contains),
+               "MCP draft reads redact every cookie and credential header before rendering")
+        expect(draftText.contains("visible") && draftText.contains("Content-Type: application/json"), "Safe draft fields survive")
+        app.settings.mcpRedactSensitiveData = false
+        let unredacted = try mcp("compose", ["action": "get", "id": draftID])["structuredContent"] as! [String: Any]
+        expect(unredacted["rawRequest"] as? String == raw, "Opting out returns the original persisted draft unchanged")
+        app.settings.mcpRedactSensitiveData = true
         let privateJob = try run("send", ["id": draftID])
         let privateResult = try mcp("compose", ["action": "result", "id": privateJob["jobId"]!])
         let privateRecord = (privateResult["structuredContent"] as! [String: Any])["result"] as! [String: Any]

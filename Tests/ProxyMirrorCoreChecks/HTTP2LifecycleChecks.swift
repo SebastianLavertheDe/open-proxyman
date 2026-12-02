@@ -20,12 +20,14 @@ func checkHTTP2EarlyResponseLifecycle(_ test: CoreAssertions) throws {
 
     let connections = LockedBox(0)
     let rejectedStreamClosed = NSBox<Void>()
+    let stalledStreamClosed = NSBox<Void>()
     let origin = try waitForNativeCheck(ServerBootstrap(group: group).childChannelInitializer { parent in
         connections.set(connections.value + 1) // the fixture has one event loop
-        return parent.configureHTTP2Pipeline(mode: .server, inboundStreamInitializer: { child in
+        let settings = nioDefaultSettings + [HTTP2Setting(parameter: .initialWindowSize, value: 256)]
+        return parent.configureHTTP2Pipeline(mode: .server, initialLocalSettings: settings, targetWindowSize: 256, inboundStreamInitializer: { child in
             child.eventLoop.makeCompletedFuture {
                 try child.pipeline.syncOperations.addHandlers([HTTP2FramePayloadToHTTP1ServerCodec(),
-                    EarlyResponseOrigin(closed: rejectedStreamClosed)])
+                    EarlyResponseOrigin(closed: rejectedStreamClosed, stalled: stalledStreamClosed)])
             }
         }).map { _ in () }
     }.bind(host: "127.0.0.1", port: 0))
@@ -33,7 +35,8 @@ func checkHTTP2EarlyResponseLifecycle(_ test: CoreAssertions) throws {
     let host = "early.lifecycle.test"
     let rules = RulesSnapshot(mapRemote: [ProxyRule(pattern: "*", target: "http://127.0.0.1:\(origin.localAddress!.port!)")])
     let poolReady = NSBox<NativePoolReference>()
-    let proxy = try nativeHTTP2Listener(group: group, engine: engine, host: host, rules: rules) { channel, pool in
+    let proxy = try nativeHTTP2Listener(group: group, engine: engine, host: host, rules: rules,
+                                        responseIdleTimeout: .milliseconds(500)) { channel, pool in
         poolReady.store(NativePoolReference(channel: channel, pool: pool))
     }
     defer { try? waitForNativeCheck(proxy.close()) }
@@ -67,6 +70,37 @@ func checkHTTP2EarlyResponseLifecycle(_ test: CoreAssertions) throws {
     test.equal(connections.value, 1, "HTTP/2 early upload cancellation preserves the upstream parent for reuse")
     test.equal(try waitForNativeCheck(pool.channel.eventLoop.submit { pool.pool.activeStreamCount }), 0,
                "HTTP/2 normal completion also returns the acquired pool slot")
+
+    for path in ["/held-upload", "/held-duplex"] {
+        let held = NativeResponseCollector()
+        let heldStream = try client.open(held)
+        var heldPost = post
+        heldPost.uri = path
+        let uploadBody = ByteBuffer(bytes: Array(repeating: UInt8(42), count: 4096))
+        try waitForNativeCheck(heldStream.writeAndFlush(HTTPClientRequestPart.head(heldPost)))
+        try waitForNativeCheck(heldStream.writeAndFlush(HTTPClientRequestPart.body(.byteBuffer(uploadBody))))
+        try waitForNativeCheck(heldStream.writeAndFlush(HTTPClientRequestPart.end(nil)))
+        let heldResult = try held.response.wait(timeout: 4).get()
+        test.equal(heldResult.status.code, 200, "\(path) completes after flow control releases request END_STREAM")
+    }
+
+    let stalled = try client.open(NativeResponseCollector())
+    var stalledGet = get
+    stalledGet.uri = "/stalled"
+    try waitForNativeCheck(stalled.writeAndFlush(HTTPClientRequestPart.head(stalledGet)))
+    try waitForNativeCheck(stalled.writeAndFlush(HTTPClientRequestPart.end(nil)))
+    try waitForNativeCheck(stalled.closeFuture, timeout: 4)
+    try stalledStreamClosed.wait(timeout: 4)
+    test.equal(try waitForNativeCheck(pool.channel.eventLoop.submit { pool.pool.activeStreamCount }), 0,
+               "An upstream that stalls after its response head releases its stream")
+
+    let events = NativeResponseCollector()
+    let streamEvents = try client.open(events)
+    var eventsGet = get
+    eventsGet.uri = "/events"
+    try waitForNativeCheck(streamEvents.writeAndFlush(HTTPClientRequestPart.head(eventsGet)))
+    try waitForNativeCheck(streamEvents.writeAndFlush(HTTPClientRequestPart.end(nil)))
+    test.equal(try events.response.wait(timeout: 4).get().status.code, 200, "Quiet HTTP/2 SSE survives the body idle interval")
 }
 
 private struct NativePoolReference: @unchecked Sendable {
@@ -78,11 +112,59 @@ private final class EarlyResponseOrigin: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
     private let closed: NSBox<Void>
+    private let stalled: NSBox<Void>
+    private var heldUploadBytes: Int?
+    private var repliedEarly = false
 
-    init(closed: NSBox<Void>) { self.closed = closed }
+    init(closed: NSBox<Void>, stalled: NSBox<Void>) {
+        self.closed = closed
+        self.stalled = stalled
+    }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        guard case .head(let request) = unwrapInboundIn(data) else { return }
+        let part = unwrapInboundIn(data)
+        if let received = heldUploadBytes {
+            switch part {
+            case .body(let bytes): heldUploadBytes = received + bytes.readableBytes
+            case .end:
+                guard received == 4096 else { context.close(promise: nil); return }
+                if !repliedEarly {
+                    context.write(wrapOutboundOut(.head(.init(version: .http1_1, status: .ok))), promise: nil)
+                }
+                context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+            case .head: break
+            }
+            return
+        }
+        guard case .head(let request) = part else { return }
+        if request.uri == "/held-upload" || request.uri == "/held-duplex" {
+            heldUploadBytes = 0
+            repliedEarly = request.uri == "/held-duplex"
+            if repliedEarly {
+                context.writeAndFlush(wrapOutboundOut(.head(.init(version: .http1_1, status: .ok))), promise: nil)
+            }
+            let channel = context.channel
+            channel.setOption(ChannelOptions.autoRead, value: false).whenSuccess {
+                channel.eventLoop.scheduleTask(in: .seconds(1)) {
+                    channel.setOption(ChannelOptions.autoRead, value: true).whenSuccess { channel.read() }
+                }
+            }
+            return
+        }
+        if request.uri == "/stalled" || request.uri == "/events" {
+            let events = request.uri == "/events"
+            let fields = NIOHTTP1.HTTPHeaders([("content-type", events ? "text/event-stream" : "application/octet-stream")])
+            context.writeAndFlush(wrapOutboundOut(.head(.init(version: .http1_1, status: .ok, headers: fields))), promise: nil)
+            if events {
+                let channel = context.channel
+                context.eventLoop.scheduleTask(in: .seconds(1)) {
+                    channel.writeAndFlush(HTTPServerResponsePart.end(nil), promise: nil)
+                }
+            } else {
+                context.channel.closeFuture.whenComplete { _ in self.stalled.store(()) }
+            }
+            return
+        }
         let reject = request.uri == "/reject"
         if reject { context.channel.closeFuture.whenComplete { _ in self.closed.store(()) } }
         let response = NIOHTTP1.HTTPResponseHead(version: .http1_1, status: reject ? .payloadTooLarge : .ok,

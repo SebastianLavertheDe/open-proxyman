@@ -13,6 +13,10 @@ struct SSEEvent: Codable, Equatable, Sendable {
     let retry: Int?
     /// nil when restored from a body that did not retain per-event arrival times.
     let at: Date?
+
+    var captureCost: Int {
+        MemoryLayout<SSEEvent>.stride + event.utf8.count + data.utf8.count + (id?.utf8.count ?? 0)
+    }
 }
 
 struct SSEStreamState {
@@ -25,6 +29,9 @@ struct SSEStreamState {
     private var discardLine = false
     private var firstLine = true
     private var retainedBytes = 0
+    private var eventCount = 0
+    var admit: ((Int) -> Bool)?
+
     private var declaredEvent: String?
     private var declaredRetry: Int?
     private var lastID: String?
@@ -34,6 +41,12 @@ struct SSEStreamState {
     static let maxDataPerEvent = 64 * 1024
     static let maxPendingBytes = 64 * 1024
     static let maxRetainedBytes = 1024 * 1024
+
+    mutating func drainEvents() -> [SSEEvent] {
+        let batch = events
+        events = []
+        return batch
+    }
 
     static func matches(_ contentType: String) -> Bool {
         contentType.split(separator: ";", maxSplits: 1).first?
@@ -120,15 +133,20 @@ struct SSEStreamState {
         }
         guard !discardEvent, !dataLines.isEmpty else { return }
         let size = dataBytes + (declaredEvent?.utf8.count ?? 0) + (lastID?.utf8.count ?? 0)
-        guard events.count < Self.maxEvents, size <= Self.maxRetainedBytes - retainedBytes else {
+        guard eventCount < Self.maxEvents, size <= Self.maxRetainedBytes - retainedBytes else {
             truncated = true
             return
         }
         retainedBytes += size
         let event = declaredEvent.flatMap { $0.isEmpty ? nil : $0 } ?? "message"
-        events.append(SSEEvent(index: events.count, event: event,
-                               data: dataLines.joined(separator: "\n"), id: lastID,
-                               retry: declaredRetry, at: date))
+        let record = SSEEvent(index: eventCount, event: event, data: dataLines.joined(separator: "\n"),
+                              id: lastID, retry: declaredRetry, at: date)
+        guard admit?(record.captureCost) != false else {
+            truncated = true
+            return
+        }
+        events.append(record)
+        eventCount += 1
     }
 }
 
@@ -206,7 +224,10 @@ final class SSEBodyStream {
     private var decodedBytes = 0
     private static let decodedLimit = ContentCoding.maxDecodedBytes
 
-    init(headers: HTTPHeaders) {
+    func drainEvents() -> [SSEEvent] { parser.drainEvents() }
+
+    init(headers: HTTPHeaders, admit: ((Int) -> Bool)? = nil) {
+        parser.admit = admit
         let encodings = Self.encodings(headers)
         if encodings.isEmpty {
             inflater = nil
@@ -398,14 +419,8 @@ enum SSEBodyRecovery {
 }
 
 extension Transaction {
-    func applySSESnapshot(_ snapshot: SSEInspectionSnapshot, preservingArrivalTimes: Bool = false) {
-        let previous = preservingArrivalTimes ? Dictionary(sseEvents.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
-        sseEvents = snapshot.events.map { event in
-            guard let original = previous[event.index], original.event == event.event,
-                  original.data == event.data, original.id == event.id, original.retry == event.retry else { return event }
-            return SSEEvent(index: event.index, event: event.event, data: event.data,
-                            id: event.id, retry: event.retry, at: original.at)
-        }
+    func applySSESnapshot(_ snapshot: SSEInspectionSnapshot) {
+        sseEvents = snapshot.events
         sseEventsTruncated = snapshot.truncated
         sseParseIssue = snapshot.issue
         sseDecodingDeferred = snapshot.deferred
@@ -413,7 +428,7 @@ extension Transaction {
 
     func restoreSSEFromBody() {
         guard isSSE else { return }
-        applySSESnapshot(SSEBodyRecovery.recover(responseBody, headers: responseHeaders,
+        applySSESnapshot(SSEBodyRecovery.recover(responseBody, headers: responseBodyHeaders,
             complete: responseBodyComplete, truncated: responseTruncated, failed: state == .failed))
     }
 }

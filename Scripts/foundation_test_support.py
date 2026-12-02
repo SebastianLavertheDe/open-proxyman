@@ -12,6 +12,21 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def zlib_compiler_flags(directory, include=None, library=None):
+    flags = []
+    # The macOS SDK already declares the zlib Clang module.
+    if sys.platform != "darwin":
+        module = directory / "zlib"
+        module.mkdir()
+        (module / "shim.h").write_text("#include <zlib.h>\n")
+        (module / "module.modulemap").write_text('module zlib [system] { header "shim.h" export * }\n')
+        flags.extend(["-I", str(module)])
+    if include:
+        flags.extend(["-I", str(include)])
+    flags.extend(["-Xlinker", str(library)] if library else ["-lz"])
+    return flags
+
+
 def build_foundation_module(compiler, directory, *, c_include_directories=()):
     directory = Path(directory)
     production = ROOT / "Sources/ProxyMirrorFoundation"

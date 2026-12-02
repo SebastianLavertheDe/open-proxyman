@@ -83,6 +83,18 @@ enum MCPDataRedaction {
         String(key.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
+    static func headerValue(_ name: String, value: String) -> String {
+        sensitiveKeys.contains(normalized(name)) ? marker : text(value)
+    }
+
+    static func textBody(_ data: Data, depth: Int = 0) -> String? {
+        guard let string = String(data: data, encoding: .utf8),
+              !string.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else {
+            return nil
+        }
+        return text(string, depth: depth)
+    }
+
     static func jsonData(_ data: Data) throws -> Data {
         let object = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         return try JSONSerialization.data(withJSONObject: sanitize(object), options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes])
@@ -99,6 +111,8 @@ enum MCPDataRedaction {
             let graphQLVariables = graphQLDocument?.variables ?? []
             var safe: [String: Any] = [:]
             for (field, nested) in fields {
+                // A private HAR export must not carry a second, original copy of its body.
+                if field == "_proxyMirrorWireBody" { continue }
                 if normalized(field) == "cookies" { safe[field] = [] as [Any] }
                 else if field == "variables", graphQLDocument?.text == marker { safe[field] = marker }
                 else if field == "variables", let variables = nested as? [String: Any], !graphQLVariables.isEmpty {
@@ -107,7 +121,8 @@ enum MCPDataRedaction {
                             : sanitize(pair.value, key: pair.key, depth: depth + 1)
                     }
                 }
-                else if field == "text", fields["encoding"] as? String == "base64", let encoded = nested as? String {
+                else if field == "text", (fields["encoding"] ?? fields["_encoding"]) as? String == "base64",
+                        let encoded = nested as? String {
                     safe[field] = sanitizedBase64(encoded, depth: depth + 1)
                 } else { safe[field] = sanitize(nested, key: field, depth: depth + 1) }
             }
@@ -125,12 +140,8 @@ enum MCPDataRedaction {
 
     private static func sanitizedBase64(_ encoded: String, depth: Int) -> String {
         guard !encoded.isEmpty else { return encoded }
-        guard let bytes = Data(base64Encoded: encoded), let string = String(data: bytes, encoding: .utf8),
-              !string.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else {
-            // Opaque/compressed bodies cannot be checked for credentials safely.
-            return Data(marker.utf8).base64EncodedString()
-        }
-        return Data(text(string, depth: depth).utf8).base64EncodedString()
+        guard let bytes = Data(base64Encoded: encoded) else { return Data(marker.utf8).base64EncodedString() }
+        return Data((textBody(bytes, depth: depth) ?? marker).utf8).base64EncodedString()
     }
 
     static func text(_ input: String, depth: Int = 0) -> String {

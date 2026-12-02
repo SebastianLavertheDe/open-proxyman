@@ -3,6 +3,7 @@ import Dispatch
 import Foundation
 import ProxyMirrorSystemProxy
 import ProxyMirrorFoundation
+import SystemConfiguration
 
 private final class Service: NSObject, NSXPCListenerDelegate {
     private struct Lease {
@@ -15,6 +16,8 @@ private final class Service: NSObject, NSXPCListenerDelegate {
     private let queue = DispatchQueue(label: "ProxyMirror.SystemProxyService")
     private var lease: Lease?
     private var recoveryScheduled = false
+    private var serviceMonitor: SCPreferences?
+    private var enrollmentRetryScheduled = false
 
     init(uid: uid_t) { self.uid = uid }
 
@@ -76,11 +79,42 @@ private final class Service: NSObject, NSXPCListenerDelegate {
                                            bypassHosts: bypassHosts, captureLocalRequests: captureLocalRequests)
         lease = Lease(owner: owner, settings: settings, lock: lock)
         do {
+            try monitorServices()
             try settings.enable()
         } catch {
             lease?.owner = nil
             if restoreLease() != nil { scheduleRecovery() }
             throw error
+        }
+    }
+
+    private func monitorServices() throws {
+        guard let preferences = SCPreferencesCreate(nil, "ProxyMirror network services" as CFString, nil) else {
+            throw SystemProxyError(String(cString: SCErrorString(SCError())))
+        }
+        var context = SCPreferencesContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                           retain: nil, release: nil, copyDescription: nil)
+        guard SCPreferencesSetCallback(preferences, { _, _, info in
+            guard let info else { return }
+            Unmanaged<Service>.fromOpaque(info).takeUnretainedValue().enrollNewServices()
+        }, &context), SCPreferencesSetDispatchQueue(preferences, queue) else {
+            throw SystemProxyError(String(cString: SCErrorString(SCError())))
+        }
+        serviceMonitor = preferences
+    }
+
+    private func enrollNewServices() {
+        guard let lease, lease.owner != nil else { return }
+        do {
+            try lease.settings.enrollNewServices()
+        } catch {
+            guard !enrollmentRetryScheduled else { return }
+            NSLog("[ProxyMirror] 新网络服务接管等待重试：%@", error.localizedDescription)
+            enrollmentRetryScheduled = true
+            queue.asyncAfter(deadline: .now() + .seconds(2)) {
+                self.enrollmentRetryScheduled = false
+                self.enrollNewServices()
+            }
         }
     }
 
@@ -121,6 +155,10 @@ private final class Service: NSObject, NSXPCListenerDelegate {
         guard let lease else { return nil }
         do {
             try lease.settings.restore(previousConfiguration: previousConfiguration)
+            if let monitor = serviceMonitor {
+                SCPreferencesSetDispatchQueue(monitor, nil)
+                serviceMonitor = nil
+            }
             Darwin.close(lease.lock)
             self.lease = nil
             return nil

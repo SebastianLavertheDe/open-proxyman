@@ -34,7 +34,7 @@ def main():
         dispatch = """
     @MainActor
     private static func executeRequest(_ arguments: [String: Any], app: AppState, redactForMCP: Bool) throws -> Data {
-        try AutomationWorkbench.execute(arguments, app: app, defaults: app.defaults)
+        try AutomationWorkbench.execute(arguments, app: app, defaults: app.defaults, redactForMCP: redactForMCP)
     }
 """
         (directory / "AutomationEnvelope.swift").write_text("import Foundation\nenum AutomationControl {\n" + envelope + encoding + dispatch + "}\n")

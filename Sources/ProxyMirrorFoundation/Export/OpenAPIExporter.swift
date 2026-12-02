@@ -32,14 +32,20 @@ package enum OpenAPIExporter {
                                        "schema": JSONSchemaInferencer.infer(observations)])
                 }
                 for name in Set(values.flatMap { $0.query.map(\.name) }).sorted() {
-                    let observations = values.flatMap { $0.query.filter { $0.name == name }.map { scalar($0.value ?? "") } }
+                    let occurrences = values.map { sample in
+                        sample.query.filter { $0.name == name }.map { scalar($0.value ?? "") }
+                    }
+                    let observations = occurrences.flatMap { $0 }
+                    let schema = JSONSchemaInferencer.infer(observations)
                     var parameter: [String: Any] = ["name": name, "in": "query",
-                        "required": values.allSatisfy { $0.query.contains { $0.name == name } },
-                        "schema": JSONSchemaInferencer.infer(observations)]
-                    if let example = observations.first { parameter["example"] = example }
-                    if values.contains(where: { $0.query.filter { $0.name == name }.count > 1 }) {
-                        parameter["schema"] = ["type": "array", "items": JSONSchemaInferencer.infer(observations)]
+                        "required": occurrences.allSatisfy { !$0.isEmpty }]
+                    if let repeated = occurrences.first(where: { $0.count > 1 }) {
+                        parameter["schema"] = ["type": "array", "items": schema]
+                        parameter["example"] = repeated
                         parameter["style"] = "form"; parameter["explode"] = true
+                    } else {
+                        parameter["schema"] = schema
+                        parameter["example"] = observations.first
                     }
                     parameters.append(parameter)
                 }

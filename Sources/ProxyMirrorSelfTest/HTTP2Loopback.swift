@@ -108,6 +108,23 @@ func runHTTP2LoopbackTests() {
         eq(client["large"]?.bodySHA256, "e781d20bc8ec496139840b710d1540bcf027533036ad997d3063be3139e42cd7",
            "HTTP/2: flow-controlled body arrives intact")
 
+        // The SOCKS client resolves the origin locally. Only the IP supplied in its handshake is routable.
+        do {
+            let savedDNS = InterceptionConfig.shared.dnsSpoof.value
+            let savedSSL = rules.sslProxyingList
+            defer {
+                rules.sslProxyingList = savedSSL
+                InterceptionConfig.shared.dnsSpoof.set(savedDNS)
+            }
+            rules.sslProxyingList = []
+            InterceptionConfig.shared.dnsSpoof.set([])
+            let socks = try runClient("socks-ip")
+            eq(socks["socks-ip"]?.text, "/socks-ip", "SOCKS5 IP target is dialed with the TLS SNI authority")
+            eq(socks["socks-ip"]?.protocol, "HTTP/2.0", "SOCKS5 IP and DNS SNI negotiate downstream HTTP/2")
+            eq(socks["socks-ip"]?.origin, "HTTP/2.0", "SOCKS5 IP and DNS SNI negotiate upstream HTTP/2")
+            eq(socks["socks-other-authority"]?.status, 421, "An IP-address tunnel rejects unrelated HTTP/2 authorities")
+        }
+
         let left = sink.records.first { $0.path == "/left" && !$0.isTunnel }
         let right = sink.records.first { $0.path == "/right" && !$0.isTunnel }
         check(left?.connectionDetails?.downstreamStream != nil &&

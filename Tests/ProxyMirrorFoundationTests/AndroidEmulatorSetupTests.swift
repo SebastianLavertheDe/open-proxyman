@@ -7,6 +7,8 @@ final class AndroidEmulatorSetupTests: XCTestCase {
         var commands: [[String]] = []
         var proxies = ["emulator-5554": ":0", "emulator-5556": "old.proxy:8080"]
         var certificates: [String: String] = [:]
+        var secondDeviceAPI = 34
+        var offline: Set<String> = []
         var failPush = false
         var failRemoveCertificate = false
         var raceCertificate: String?
@@ -18,7 +20,8 @@ final class AndroidEmulatorSetupTests: XCTestCase {
             commands.append(args)
             if args == ["devices"] { return "List of devices attached\nemulator-5554\tdevice\nemulator-5556\tdevice\n" }
             let serial = args[1], rest = Array(args.dropFirst(2))
-            if rest == ["shell", "getprop", "ro.build.version.sdk"] { return serial == "emulator-5554" ? "33" : "34" }
+            if offline.contains(serial) { throw CocoaError(.fileReadUnknown) }
+            if rest == ["shell", "getprop", "ro.build.version.sdk"] { return serial == "emulator-5554" ? "33" : String(secondDeviceAPI) }
             if rest == ["shell", "getprop", "ro.build.fingerprint"] || rest == ["shell", "getprop", "ro.build.flavor"] { return "sdk_google_phone_x86_64" }
             if rest == ["shell", "settings", "get", "global", "http_proxy"] {
                 if let onProxyRead { self.onProxyRead = nil; try onProxyRead() }
@@ -191,4 +194,50 @@ final class AndroidEmulatorSetupTests: XCTestCase {
         XCTAssertEqual(try setup.entries(), [])
     }
 
+
+    func testProxyAndCertificateCanBeAddedInEitherOrderAcrossRelaunch() throws {
+        for proxyFirst in [true, false] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let fixture = Fixture(), cert = dir.appendingPathComponent("ca.pem"), journal = dir.appendingPathComponent("journal.json")
+            try fixture.certificate.write(to: cert, atomically: true, encoding: .utf8)
+            let setup = AndroidEmulatorSetup(journal: journal, command: fixture.run)
+            let devices = try setup.devices(certificateHash: "1234abcd")
+            let serial = "emulator-5554", proxy = "10.0.2.2:9090"
+            XCTAssertEqual(try setup.override(devices, certificate: cert, certificateHash: "1234abcd",
+                                              proxy: proxy, installCertificate: !proxyFirst, setProxy: proxyFirst), [serial])
+            let reopened = AndroidEmulatorSetup(journal: journal, command: fixture.run)
+            XCTAssertEqual(try reopened.override(devices, certificate: cert, certificateHash: "1234abcd",
+                                                 proxy: proxy, installCertificate: proxyFirst, setProxy: !proxyFirst), [serial])
+            XCTAssertEqual(try reopened.override(devices, certificate: cert, certificateHash: "1234abcd", proxy: proxy), [])
+            XCTAssertEqual(fixture.proxies[serial], proxy)
+            XCTAssertEqual(fixture.certificates[serial], fixture.certificate)
+            XCTAssertEqual(try reopened.revert(), [serial])
+            XCTAssertEqual(fixture.proxies[serial], ":0")
+            XCTAssertNil(fixture.certificates[serial])
+        }
+    }
+
+    func testOfflineDeviceDoesNotBlockOtherDevicesFromReverting() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fixture = Fixture(), cert = dir.appendingPathComponent("ca.pem")
+        fixture.secondDeviceAPI = 33
+        try fixture.certificate.write(to: cert, atomically: true, encoding: .utf8)
+        let setup = AndroidEmulatorSetup(journal: dir.appendingPathComponent("journal.json"), command: fixture.run)
+        let devices = try setup.devices(certificateHash: "1234abcd")
+        _ = try setup.override(devices, certificate: cert, certificateHash: "1234abcd", proxy: "10.0.2.2:9090")
+        fixture.offline.insert("emulator-5554")
+        XCTAssertThrowsError(try setup.revert()) {
+            XCTAssertEqual(($0 as? AndroidEmulatorSetup.RecoveryFailure)?.restored, ["emulator-5556"])
+        }
+        XCTAssertEqual(fixture.proxies["emulator-5556"], "old.proxy:8080")
+        XCTAssertNil(fixture.certificates["emulator-5556"])
+        XCTAssertEqual(try setup.entries().map(\.serial), ["emulator-5554"])
+        fixture.offline.removeAll()
+        XCTAssertEqual(try setup.revert(), ["emulator-5554"])
+        XCTAssertEqual(try setup.entries(), [])
+    }
 }

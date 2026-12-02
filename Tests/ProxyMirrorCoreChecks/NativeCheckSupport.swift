@@ -15,7 +15,7 @@ func waitForNativeCheck<T: Sendable>(_ future: EventLoopFuture<T>, timeout: Time
 }
 
 func nativeHTTP2Listener(group: EventLoopGroup, engine: ProxyEngine, host: String, port: Int = 443,
-                         rules: RulesSnapshot,
+                         rules: RulesSnapshot, responseIdleTimeout: TimeAmount = .seconds(30),
                          poolReady: @escaping (Channel, HTTP2UpstreamPool) -> Void = { _, _ in }) throws -> Channel {
     try waitForNativeCheck(ServerBootstrap(group: group).childChannelInitializer { parent in
         let pool = HTTP2UpstreamPool(downstream: parent, listenerPort: 0)
@@ -25,7 +25,7 @@ func nativeHTTP2Listener(group: EventLoopGroup, engine: ProxyEngine, host: Strin
                 try child.pipeline.syncOperations.addHandlers([
                     HTTP2HeaderValidation(), HTTP2FramePayloadToHTTP1ServerCodec(),
                     HTTP2ProxyStream(engine: engine, pool: pool, authorityHost: host, authorityPort: port,
-                        client: nil, clientApplication: nil, requestRules: { rules }),
+                        client: nil, clientApplication: nil, responseIdleTimeout: responseIdleTimeout, requestRules: { rules }),
                 ])
             }
         }).map { _ in () }

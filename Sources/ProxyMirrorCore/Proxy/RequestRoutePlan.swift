@@ -69,7 +69,7 @@ struct RequestRoutePlan {
         }
         routed.headers.set(name: "Host", value: URLParser.authority(host: routed.host, port: routed.port, scheme: routed.scheme))
         if rules.noCaching {
-            for name in ["If-None-Match", "If-Modified-Since", "If-Unmodified-Since"] { routed.headers.remove(name: name) }
+            routed.headers.disableRequestCaching(method: routed.method)
         }
         return Upstream(request: routed, originalURL: request.url, mappedRemote: remote != nil,
                         noCaching: rules.noCaching, resolvedAddress: resolve(routed.host), simulation: sample(routed.host))
@@ -78,7 +78,8 @@ struct RequestRoutePlan {
     static func responseHeaders(_ headers: HTTPHeaders, noCaching: Bool) -> HTTPHeaders {
         guard noCaching else { return headers }
         var fields = headers
-        for name in ["Cache-Control", "ETag", "Last-Modified", "Expires", "Age"] { fields.remove(name: name) }
+        for name in ["ETag", "Last-Modified", "Expires", "Age"] { fields.remove(name: name) }
+        fields.set(name: "Cache-Control", value: "no-store")
         return fields
     }
 }

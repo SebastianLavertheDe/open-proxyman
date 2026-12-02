@@ -227,7 +227,7 @@ enum LocalControl {
             state = tx.state.rawValue
             durationMS = tx.duration * 1000
             requestBytes = max(tx.requestBytes, tx.requestBody.count)
-            responseBytes = max(tx.responseBytes, tx.responseBody.count)
+            responseBytes = tx.responseTransferBytes
             requestTruncated = tx.requestTruncated
             responseTruncated = tx.responseTruncated
             rules = tx.ruleMatches

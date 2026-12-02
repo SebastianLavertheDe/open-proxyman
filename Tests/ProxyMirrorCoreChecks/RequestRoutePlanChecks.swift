@@ -38,6 +38,7 @@ func checkRequestRoutePlans(_ test: CoreAssertions) throws {
     let response = HTTPHeaders([("Cache-Control", "max-age=60"), ("eTaG", "v1"), ("X-Preserve", "yes")])
     let cleared = RequestRoutePlan.responseHeaders(response, noCaching: true)
     test.equal(cleared.value(of: "ETag"), nil, "Both protocols remove response validators case-insensitively")
+    test.equal(cleared.values(of: "Cache-Control"), ["no-store"], "Clients cannot cache a response when caching is disabled")
     test.equal(cleared.value(of: "X-Preserve"), "yes", "No-cache preserves unrelated response fields")
     test.equal(RequestRoutePlan.responseHeaders(response, noCaching: false).rawBytes, response.rawBytes,
                "A request retains its original no-cache snapshot if settings later change")

@@ -79,16 +79,22 @@ final class CertificateAuthority: @unchecked Sendable {
 
     private func loadOrCreateCA() throws {
         if caCertificate != nil { return }
-        if let certPEM = try? String(contentsOf: caCertPath, encoding: .utf8),
-           let keyPEM = try? String(contentsOf: caKeyPath, encoding: .utf8),
-           let key = try? Certificate.PrivateKey(pemEncoded: keyPEM),
-           let cert = try? X509.Certificate(pemEncoded: certPEM),
-           key.publicKey == cert.publicKey {
-            let tls = try NIOSSLCertificate(bytes: Array(certPEM.utf8), format: .pem)
-            storeCA(certificate: cert, key: key, pem: certPEM, tls: tls)
+        func readPEM(_ path: URL) throws -> String? {
+            do { return try String(contentsOf: path, encoding: .utf8) }
+            catch CocoaError.fileReadNoSuchFile { return nil }
+        }
+        let certificatePEM = try readPEM(caCertPath)
+        let privateKeyPEM = try readPEM(caKeyPath)
+        if certificatePEM == nil && privateKeyPEM == nil {
+            try generateCA()
             return
         }
-        try generateCA()
+        guard let certificatePEM, let privateKeyPEM else { throw CocoaError(.fileReadCorruptFile) }
+        let cert = try X509.Certificate(pemEncoded: certificatePEM)
+        let key = try Certificate.PrivateKey(pemEncoded: privateKeyPEM)
+        guard cert.publicKey == key.publicKey else { throw CocoaError(.fileReadCorruptFile) }
+        let tls = try NIOSSLCertificate(bytes: Array(certificatePEM.utf8), format: .pem)
+        storeCA(certificate: cert, key: key, pem: certificatePEM, tls: tls)
     }
 
     private func generateCA() throws {

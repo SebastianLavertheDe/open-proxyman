@@ -275,6 +275,18 @@ func client(proxyAddress, ca, origin, fallback, scenario string) {
 	c := &http.Client{Transport: transport, Timeout: 8 * time.Second}
 	base := "https://allowed.pm.test:" + origin
 	result := make(map[string]observation)
+	if scenario == "socks-ip" {
+		proxy.Scheme = "socks5"
+		transport.TLSClientConfig.ServerName = "allowed.pm.test"
+		req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+origin+"/socks-ip", nil)
+		req.Host = "allowed.pm.test:" + origin
+		result[scenario] = request(c, req)
+		other := req.Clone(context.Background())
+		other.Host = "unrelated.pm.test:" + origin
+		result["socks-other-authority"] = request(c, other)
+		json.NewEncoder(os.Stdout).Encode(result)
+		return
+	}
 	if scenario == "map-local" {
 		slow, err := c.Get(base + "/local-stream")
 		if err != nil {

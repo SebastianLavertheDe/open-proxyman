@@ -94,27 +94,48 @@ public final class AndroidEmulatorSetup {
         var entries = try load()
         var changed: [String] = []
         for device in devices where device.supported {
-            guard !entries.contains(where: { $0.serial == device.serial }) else { continue }
-            let previousProxy = try currentProxy(device.serial)
-            guard safeProxy(previousProxy) else { throw Failure.invalidInput }
-            let present = try exists(device.serial, destination)
-            if installCertificate && present {
-                let existing = try run(device.serial, ["shell", "cat", destination])
-                guard normalized(existing) == normalized(supplied) else { throw Failure.certificateConflict(device.serial) }
+            let index = entries.firstIndex { $0.serial == device.serial }
+            let prior = index.map { entries[$0] }
+            let current = try currentProxy(device.serial)
+            guard safeProxy(current) else { throw Failure.invalidInput }
+            let changeProxy = setProxy && current != proxy
+            if setProxy, let prior, prior.proxyPending {
+                guard proxy == prior.appliedProxy,
+                      current == prior.appliedProxy || equivalentProxy(current, prior.originalProxy) else {
+                    throw Failure.proxyChanged(device.serial)
+                }
             }
-            let entry = Entry(serial: device.serial, originalProxy: previousProxy,
-                              appliedProxy: setProxy ? proxy : previousProxy,
-                              certificatePath: destination,
-                              stagingPath: Self.certificatesDirectory + ".proxymirror-" + UUID().uuidString + ".tmp",
-                              expectedCertificate: supplied, proxyPending: setProxy && previousProxy != proxy,
-                              certificatePending: installCertificate && !present)
-            guard entry.proxyPending || entry.certificatePending else { continue }
-            entries.append(entry)
+            if installCertificate, let prior, prior.certificatePending {
+                guard prior.certificatePath == destination,
+                      normalized(prior.expectedCertificate) == normalized(supplied) else {
+                    throw Failure.certificateConflict(device.serial)
+                }
+            }
+            var changeCertificate = false
+            if installCertificate {
+                if try exists(device.serial, destination) {
+                    let existing = try run(device.serial, ["shell", "cat", destination])
+                    guard normalized(existing) == normalized(supplied) else { throw Failure.certificateConflict(device.serial) }
+                } else {
+                    changeCertificate = true
+                }
+            }
+            guard changeProxy || changeCertificate else { continue }
+            let ownedProxy = prior.flatMap { $0.proxyPending ? $0 : nil }
+            let ownedCertificate = prior.flatMap { $0.certificatePending ? $0 : nil }
+            let entry = Entry(serial: device.serial, originalProxy: ownedProxy?.originalProxy ?? current,
+                              appliedProxy: setProxy ? proxy : (prior?.appliedProxy ?? current),
+                              certificatePath: ownedCertificate?.certificatePath ?? destination,
+                              stagingPath: prior?.stagingPath ?? Self.certificatesDirectory + ".proxymirror-" + UUID().uuidString + ".tmp",
+                              expectedCertificate: ownedCertificate?.expectedCertificate ?? supplied,
+                              proxyPending: ownedProxy != nil || changeProxy,
+                              certificatePending: ownedCertificate != nil || changeCertificate)
+            if let index { entries[index] = entry } else { entries.append(entry) }
             try save(entries)
-            if entry.proxyPending {
+            if changeProxy {
                 _ = try run(device.serial, ["shell", "settings", "put", "global", "http_proxy", proxy])
             }
-            if entry.certificatePending {
+            if changeCertificate {
                 try root(device.serial)
                 _ = try run(device.serial, ["remount"])
                 _ = try run(device.serial, ["push", snapshot.path, entry.stagingPath])
@@ -128,60 +149,80 @@ public final class AndroidEmulatorSetup {
         return changed
     }
 
-    /// Each completed recovery step is saved, so later failures do not replay it.
+    public struct RecoveryFailure: LocalizedError {
+        public let restored: [String]
+        public let failures: [(serial: String, error: Error)]
+
+        public var errorDescription: String? {
+            failures.map { $0.serial + ": " + $0.error.localizedDescription }.joined(separator: "\n")
+        }
+    }
+
+    /// Journal writes abort the batch. A device error leaves that entry pending while the others recover.
     public func revert(reboot: Bool = false) throws -> [String] {
         lock.lock(); defer { lock.unlock() }
         var entries = try load()
         var restored: [String] = []
-        while let first = entries.first {
-            var entry = first
-            try validate(entry)
+        var failures: [(serial: String, error: Error)] = []
+        func perform(_ serial: String, _ operation: () throws -> Void) -> Bool {
+            do { try operation(); return true }
+            catch { failures.append((serial, error)); return false }
+        }
+        for entry in entries {
+            guard let index = entries.firstIndex(where: { $0.serial == entry.serial }) else { continue }
             if entry.proxyPending {
-                let current = try currentProxy(entry.serial)
-                guard current == entry.appliedProxy || equivalentProxy(current, entry.originalProxy) else { throw Failure.proxyChanged(entry.serial) }
-                if current == entry.appliedProxy {
-                    if entry.originalProxy.isEmpty || entry.originalProxy == "null" {
-                        _ = try run(entry.serial, ["shell", "settings", "delete", "global", "http_proxy"])
-                    } else {
-                        _ = try run(entry.serial, ["shell", "settings", "put", "global", "http_proxy", entry.originalProxy])
-                    }
-                }
-                entry.proxyPending = false
-                entries[0] = entry
+                guard perform(entry.serial, { try restoreProxy(entry) }) else { continue }
+                entries[index].proxyPending = false
                 try save(entries)
             }
             if entry.certificatePending {
-                let staged = try exists(entry.serial, entry.stagingPath)
-                let installed = try exists(entry.serial, entry.certificatePath)
-                if staged {
-                    if installed {
-                        let ownership = try run(entry.serial, ["shell", "if [ \(entry.stagingPath) -ef \(entry.certificatePath) ]; then echo owned; else echo foreign; fi"])
-                        if ownership.trimmingCharacters(in: .whitespacesAndNewlines) == "owned" {
-                            let current = try run(entry.serial, ["shell", "cat", entry.certificatePath])
-                            guard normalized(current) == normalized(entry.expectedCertificate) else { throw Failure.certificateConflict(entry.serial) }
-                            try root(entry.serial)
-                            _ = try run(entry.serial, ["remount"])
-                            _ = try run(entry.serial, ["shell", "rm", "-f", entry.certificatePath])
-                        }
-                        // A replacement at the final path belongs to someone else and is preserved.
-                    }
-                    try root(entry.serial)
-                    _ = try run(entry.serial, ["remount"])
-                    _ = try run(entry.serial, ["shell", "rm", "-f", entry.stagingPath])
-                } else if installed {
-                    // Without the staging inode, ownership can no longer be established.
-                    throw Failure.certificateConflict(entry.serial)
-                }
-                entry.certificatePending = false
-                entries[0] = entry
+                guard perform(entry.serial, { try removeCertificate(entry) }) else { continue }
+                entries[index].certificatePending = false
                 try save(entries)
             }
-            if reboot { _ = try run(entry.serial, ["reboot"]) }
-            entries.removeFirst()
+            if reboot {
+                guard perform(entry.serial, { _ = try run(entry.serial, ["reboot"]) }) else { continue }
+            }
+            entries.remove(at: index)
             try save(entries)
             restored.append(entry.serial)
         }
+        if failures.count == 1, restored.isEmpty { throw failures[0].error }
+        if !failures.isEmpty { throw RecoveryFailure(restored: restored, failures: failures) }
         return restored
+    }
+
+    private func restoreProxy(_ entry: Entry) throws {
+        let current = try currentProxy(entry.serial)
+        guard current == entry.appliedProxy || equivalentProxy(current, entry.originalProxy) else { throw Failure.proxyChanged(entry.serial) }
+        guard current == entry.appliedProxy else { return }
+        if entry.originalProxy.isEmpty || entry.originalProxy == "null" {
+            _ = try run(entry.serial, ["shell", "settings", "delete", "global", "http_proxy"])
+        } else {
+            _ = try run(entry.serial, ["shell", "settings", "put", "global", "http_proxy", entry.originalProxy])
+        }
+    }
+
+    private func removeCertificate(_ entry: Entry) throws {
+        let staged = try exists(entry.serial, entry.stagingPath)
+        let installed = try exists(entry.serial, entry.certificatePath)
+        guard staged else {
+            if installed { throw Failure.certificateConflict(entry.serial) }
+            return
+        }
+        if installed {
+            let ownership = try run(entry.serial, ["shell", "if [ \(entry.stagingPath) -ef \(entry.certificatePath) ]; then echo owned; else echo foreign; fi"])
+            if normalized(ownership) == "owned" {
+                let current = try run(entry.serial, ["shell", "cat", entry.certificatePath])
+                guard normalized(current) == normalized(entry.expectedCertificate) else { throw Failure.certificateConflict(entry.serial) }
+                try root(entry.serial)
+                _ = try run(entry.serial, ["remount"])
+                _ = try run(entry.serial, ["shell", "rm", "-f", entry.certificatePath])
+            }
+        }
+        try root(entry.serial)
+        _ = try run(entry.serial, ["remount"])
+        _ = try run(entry.serial, ["shell", "rm", "-f", entry.stagingPath])
     }
 
     private func normalized(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }

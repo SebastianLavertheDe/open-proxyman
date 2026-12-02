@@ -122,7 +122,7 @@ struct TrafficCondition: Codable, Equatable, Identifiable {
                 case .duration: number = tx.state == .completed ? tx.duration * 1000 : nil
                 case .status: number = tx.statusCode > 0 ? Double(tx.statusCode) : nil
                 case .requestSize: number = Double(tx.requestBytes)
-                case .responseSize: number = Double(tx.responseBytes)
+                case .responseSize: number = Double(tx.responseTransferBytes)
                 default: number = nil
                 }
                 guard let number else { return false }
@@ -156,7 +156,7 @@ struct TrafficCondition: Codable, Equatable, Identifiable {
             case .comment: values = [tx.comment]
             case .duration: values = tx.state == .completed ? [String(Int((tx.duration * 1000).rounded()))] : []
             case .requestSize: values = [String(tx.requestBytes)]
-            case .responseSize: values = [String(tx.responseBytes)]
+            case .responseSize: values = [String(tx.responseTransferBytes)]
             case .scheme:
                 values = [tx.scheme, tx.isWebSocket ? "WS" : "", tx.graphqlOperationName != nil ? "GraphQL" : ""]
             case .contentType: values = [tx.contentType, tx.requestHeaders.value(of: "Content-Type")].compactMap { $0 }
@@ -185,7 +185,7 @@ struct TrafficCondition: Codable, Equatable, Identifiable {
             keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
         return { tx in
             guard !Task.isCancelled else { return false }
-            let encodings = (request ? tx.requestHeaders : tx.responseHeaders).values(of: "Content-Encoding")
+            let encodings = (request ? tx.requestHeaders : tx.responseBodyHeaders).values(of: "Content-Encoding")
             let generation = encodings.isEmpty
                 ? (request ? tx.requestBodyGeneration : tx.responseBodyGeneration)
                 : (request ? tx.requestBodyRevision : tx.responseBodyRevision)
@@ -204,11 +204,19 @@ struct TrafficCondition: Codable, Equatable, Identifiable {
         }
     }
 
-    /// List predicates defer only GraphQL-derived metadata. Pending is a third
-    /// state, so negative comparisons and nested AND/OR cannot lose rows.
+    /// Keep expensive body and GraphQL matches off the list's main actor.
+    /// Pending propagates through nested AND/OR and negative comparisons.
     @MainActor
     func compileForPresentation() -> (Transaction) -> PresentationPredicateResult {
         guard isValid else { return { _ in .notMatched } }
+        if field == .requestBody || field == .responseBody {
+            let matcher = compileStrings()
+            let condition = PresentedBodyCondition(request: field == .requestBody) { input in
+                let data = input.decodedBody(limit: Self.bodyLimit, prefix: true)
+                return matcher(data.map { [String(decoding: $0, as: UTF8.self)] } ?? [])
+            }
+            return { condition.evaluate($0) }
+        }
         guard field == .graphql || field == .scheme else {
             let test = compile()
             return { test($0) ? .matched : .notMatched }
@@ -309,6 +317,45 @@ struct SavedTrafficFilter: Codable, Identifiable {
     var highlightName: String? = nil
 
     static let defaultsKey = "ui.savedTrafficFilters"
+}
+
+/// Only the Boolean result belongs to a filter. Work queued for an edited or
+/// closed filter holds weak references to both the predicate and transaction.
+@MainActor
+final class PresentedBodyCondition {
+    private final class Result {
+        let key: JSONFieldCache.Key
+        let matched: Bool
+        init(key: JSONFieldCache.Key, matched: Bool) {
+            self.key = key
+            self.matched = matched
+        }
+    }
+
+    let match: @Sendable (CustomJSONSnapshot) -> Bool
+    private let request: Bool
+    private let context = ["body-filter", UUID().uuidString]
+    private let results = NSMapTable<Transaction, Result>(keyOptions: [.weakMemory, .objectPointerPersonality],
+                                                          valueOptions: .strongMemory)
+
+    init(request: Bool, match: @escaping @Sendable (CustomJSONSnapshot) -> Bool) {
+        self.request = request
+        self.match = match
+    }
+
+    func evaluate(_ tx: Transaction) -> PresentationPredicateResult {
+        let values = CustomColumnValues.shared
+        let key = values.key(for: tx, request: request, context: context)
+        if let result = results.object(forKey: tx), result.key == key {
+            return result.matched ? .matched : .notMatched
+        }
+        values.enqueueBodyFilter(self, for: tx, key: key)
+        return .pending
+    }
+
+    func publish(_ matched: Bool, for tx: Transaction, key: JSONFieldCache.Key) {
+        results.setObject(Result(key: key, matched: matched), forKey: tx)
+    }
 }
 
 /// Per-predicate Boolean memo survives scalar-cache eviction. The immediate

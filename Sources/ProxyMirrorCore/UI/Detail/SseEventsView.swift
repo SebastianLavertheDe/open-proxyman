@@ -14,8 +14,8 @@ struct SseEventsView: View {
     private var recoveryInput: RecoveryInput? {
         guard tx.responseBodyComplete, !tx.responseTruncated, !tx.sseEventsTruncated,
               !tx.responseBody.isEmpty else { return nil }
-        let encodings = SSEBodyStream.encodings(tx.responseHeaders)
-        guard tx.sseDecodingDeferred || tx.sseEvents.isEmpty || !encodings.isEmpty else { return nil }
+        let encodings = SSEBodyStream.encodings(tx.responseBodyHeaders)
+        guard tx.sseEvents.isEmpty, tx.sseDecodingDeferred || tx.sseParseIssue == nil else { return nil }
         return RecoveryInput(transaction: ObjectIdentifier(tx), revision: tx.responseBodyRevision,
                              generation: tx.responseBodyGeneration, encodings: encodings)
     }
@@ -67,7 +67,7 @@ struct SseEventsView: View {
         .task(id: recoveryInput) {
             guard let input = recoveryInput else { return }
             let data = tx.responseBody
-            let headers = tx.responseHeaders
+            let headers = tx.responseBodyHeaders
             let worker = Task.detached(priority: .userInitiated) {
                 SSEBodyRecovery.recover(data, headers: headers, complete: true, truncated: false)
             }
@@ -78,7 +78,7 @@ struct SseEventsView: View {
             }
             guard !Task.isCancelled, input.transaction == ObjectIdentifier(tx),
                   input.revision == tx.responseBodyRevision, input.generation == tx.responseBodyGeneration else { return }
-            tx.applySSESnapshot(snapshot, preservingArrivalTimes: true)
+            tx.applyRecoveredSSE(snapshot)
         }
     }
 

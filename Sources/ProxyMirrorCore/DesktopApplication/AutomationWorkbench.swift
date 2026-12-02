@@ -32,7 +32,8 @@ enum AutomationWorkbench {
     private static let maximumSnapshotBytes = 1024 * 1024
     private static let maximumRetainedSnapshotBytes = 8 * 1024 * 1024
 
-    static func execute(_ arguments: [String: Any], app: AppState, defaults: UserDefaults = .standard) throws -> Data {
+    static func execute(_ arguments: [String: Any], app: AppState, defaults: UserDefaults = .standard,
+                        redactForMCP: Bool = false) throws -> Data {
         let result: Any
         switch arguments["operation"] as? String {
         case "websocket_sessions":
@@ -81,7 +82,7 @@ enum AutomationWorkbench {
                 "hasMore": matching.dropFirst(selected.count).first != nil]
             if let last = selected.last { page["nextAfterId"] = last.id.uuidString }
             result = page
-        case "compose": result = try compose(arguments, app: app, defaults: defaults)
+        case "compose": result = try compose(arguments, app: app, defaults: defaults, redactForMCP: redactForMCP)
         case "certificate_status":
             // Refresh asynchronously without blocking the main actor on a Keychain query.
             app.refreshCertificateStatus()
@@ -107,7 +108,7 @@ enum AutomationWorkbench {
         return try AutomationControl.json(result)
     }
 
-    private static func compose(_ arguments: [String: Any], app: AppState, defaults: UserDefaults) throws -> Any {
+    private static func compose(_ arguments: [String: Any], app: AppState, defaults: UserDefaults, redactForMCP: Bool) throws -> Any {
         let action = try string(arguments, key: "action") ?? "list"
         guard ["list", "create", "get", "update", "delete", "send", "result", "cancel"].contains(action) else {
             throw LocalControlError.usage("Unsupported Compose action")
@@ -141,8 +142,14 @@ enum AutomationWorkbench {
         guard let index = drafts.firstIndex(where: { $0.id == id }) else { throw LocalControlError.noMatches("Compose draft not found") }
         switch action {
         case "get":
+            var request = drafts[index].request
+            if redactForMCP {
+                request.url = MCPDataRedaction.text(request.url)
+                request.headers = request.headers.map { ($0.0, MCPDataRedaction.headerValue($0.0, value: $0.1)) }
+                request.body = request.body.map { Data((MCPDataRedaction.textBody($0) ?? MCPDataRedaction.marker).utf8) }
+            }
             return ["id": id.uuidString, "name": drafts[index].name,
-                    "rawRequest": ComposeService.rawText(from: drafts[index].request)]
+                    "rawRequest": ComposeService.rawText(from: request)]
         case "update":
             guard arguments["rawRequest"] != nil || arguments["name"] != nil else {
                 throw LocalControlError.usage("update requires name or rawRequest")
